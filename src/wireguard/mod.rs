@@ -336,17 +336,57 @@ impl Drop for WgTunnel {
     }
 }
 
-/// A WireGuard tunnel to one configured peer.
-pub struct WireGuardTunnelProvider {
+/// How a provider builds its tunnel: everything a bring-up reads, shared
+/// with the bring-up's own task.
+#[derive(Clone)]
+struct Settings {
     spec: WireGuardSpec,
-    observer: Arc<dyn TunnelObserver>,
-    tunnel: tokio::sync::Mutex<Option<Arc<WgTunnel>>>,
     download_tuning: bool,
     capture: Option<std::path::PathBuf>,
     udp_factory: Option<Arc<dyn crate::endpoint::UdpSocketFactory>>,
     datagram: Option<Arc<dyn DatagramTransport>>,
     endpoint_resolver: Option<Arc<dyn crate::endpoint::EndpointResolver>>,
     source: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
+}
+
+/// Brings tunnels up from a provider's [`Settings`].
+#[derive(Clone)]
+struct TunnelBuilder {
+    settings: Arc<Settings>,
+}
+
+/// What a provider's tunnel is now.
+enum Slot {
+    /// None, and none coming.
+    Empty,
+    /// Up, or as last seen up; [`WgTunnel::health`] says how it is.
+    Up(Arc<WgTunnel>),
+    /// Coming up. Every caller that wants a tunnel meanwhile waits for this
+    /// one bring-up and takes its outcome.
+    BringingUp(Arc<BringUp>),
+}
+
+/// The outcome of a bring-up, once there is one.
+type Outcome = Option<Result<Arc<WgTunnel>, TunnelError>>;
+
+/// One bring-up in flight, run by a task of its own so that no caller owns
+/// it: a caller that gives up, or whose future is dropped, leaves it running
+/// for the others.
+struct BringUp {
+    outcome: Arc<tokio::sync::watch::Sender<Outcome>>,
+    /// The deadline the bring-up runs to. It bounds itself by this, apart
+    /// from a carrier beneath, which bounds its own bring-up.
+    deadline: tokio::time::Instant,
+    abort: tokio::task::AbortHandle,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// A WireGuard tunnel to one configured peer.
+pub struct WireGuardTunnelProvider {
+    settings: Arc<Settings>,
+    observer: Arc<dyn TunnelObserver>,
+    /// Never held across an await.
+    slot: Arc<std::sync::Mutex<Slot>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -361,15 +401,17 @@ impl WireGuardTunnelProvider {
     /// instead of the proxy being dead until a restart.
     pub fn new(spec: WireGuardSpec, observer: Arc<dyn TunnelObserver>) -> Self {
         Self {
-            spec,
+            settings: Arc::new(Settings {
+                spec,
+                download_tuning: false,
+                capture: None,
+                udp_factory: None,
+                datagram: None,
+                endpoint_resolver: None,
+                source: Arc::new(std::sync::Mutex::new(None)),
+            }),
             observer,
-            tunnel: tokio::sync::Mutex::new(None),
-            download_tuning: false,
-            capture: None,
-            udp_factory: None,
-            datagram: None,
-            endpoint_resolver: None,
-            source: Arc::new(std::sync::Mutex::new(None)),
+            slot: Arc::new(std::sync::Mutex::new(Slot::Empty)),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -386,7 +428,7 @@ impl WireGuardTunnelProvider {
     /// so its packets pass between its tasks without waking the caller's
     /// runtime workers. Each tunnel then uses at most one core.
     pub fn with_download_tuning(mut self) -> Self {
-        self.download_tuning = true;
+        Arc::make_mut(&mut self.settings).download_tuning = true;
         self
     }
 
@@ -403,15 +445,16 @@ impl WireGuardTunnelProvider {
     ///
     /// Off unless called. Not for an instance in ordinary use.
     pub fn with_packet_capture(mut self, path: impl Into<std::path::PathBuf>) -> Self {
-        self.capture = Some(path.into());
+        Arc::make_mut(&mut self.settings).capture = Some(path.into());
         self
     }
 
     /// Bind the tunnel's OS UDP socket through `factory`, for example on a
     /// chosen egress interface.
     pub fn with_udp_factory(mut self, factory: Arc<dyn crate::endpoint::UdpSocketFactory>) -> Self {
-        self.udp_factory = Some(factory);
-        self.datagram = None;
+        let settings = Arc::make_mut(&mut self.settings);
+        settings.udp_factory = Some(factory);
+        settings.datagram = None;
         self
     }
 
@@ -422,7 +465,7 @@ impl WireGuardTunnelProvider {
         mut self,
         resolver: Arc<dyn crate::endpoint::EndpointResolver>,
     ) -> Self {
-        self.endpoint_resolver = Some(resolver);
+        Arc::make_mut(&mut self.settings).endpoint_resolver = Some(resolver);
         self
     }
 
@@ -432,8 +475,9 @@ impl WireGuardTunnelProvider {
     /// tunnel's MTU is reduced to fit inside the transport's link
     /// ([`carried_mtu`]). Replaces any [`Self::with_udp_factory`].
     pub fn with_datagram_transport(mut self, transport: Arc<dyn DatagramTransport>) -> Self {
-        self.datagram = Some(transport);
-        self.udp_factory = None;
+        let settings = Arc::make_mut(&mut self.settings);
+        settings.datagram = Some(transport);
+        settings.udp_factory = None;
         self
     }
 
@@ -490,12 +534,12 @@ impl WireGuardTunnelProvider {
         match bound {
             Ok(socket) => {
                 self.observer
-                    .tunnel_dial_succeeded(&self.spec.proxy_config_id);
+                    .tunnel_dial_succeeded(&self.settings.spec.proxy_config_id);
                 Ok(Arc::new(socket))
             }
             Err(error) => {
                 self.observer
-                    .tunnel_dial_failed(&self.spec.proxy_config_id, &error.to_string());
+                    .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error.to_string());
                 Err(error)
             }
         }
@@ -521,10 +565,25 @@ impl WireGuardTunnelProvider {
     /// tunnel, nothing listens. A tunnel whose session has expired still
     /// counts: its listener stays, and the next handshake serves it again.
     pub async fn listens_on(&self, port: u16) -> bool {
-        let guard = self.tunnel.lock().await;
-        match guard.as_ref() {
+        match self.current() {
             Some(tunnel) => tunnel.health() != Health::Dead && tunnel.stack.listening_on(port),
             None => false,
+        }
+    }
+
+    /// The tunnel that is up now, if there is one; a tunnel still coming up
+    /// is not.
+    fn current(&self) -> Option<Arc<WgTunnel>> {
+        match &*self.slot.lock().expect("WireGuard tunnel slot") {
+            Slot::Up(tunnel) => Some(Arc::clone(tunnel)),
+            Slot::Empty | Slot::BringingUp(_) => None,
+        }
+    }
+
+    /// What brings this provider's tunnels up.
+    fn builder(&self) -> TunnelBuilder {
+        TunnelBuilder {
+            settings: Arc::clone(&self.settings),
         }
     }
 
@@ -533,7 +592,7 @@ impl WireGuardTunnelProvider {
         self.tunnel()
             .await?
             .stack
-            .resolve(host, self.spec.request_timeout)
+            .resolve(host, self.settings.spec.request_timeout)
             .await
     }
 
@@ -556,11 +615,11 @@ impl WireGuardTunnelProvider {
     /// handshake established and tear it down. The provider's own session is
     /// neither used nor kept.
     pub async fn probe_handshake(&self) -> Result<WireGuardHandshake, TunnelError> {
-        let spec = &self.spec;
+        let spec = &self.settings.spec;
         let endpoint = spec.endpoint_description();
         let peer_public_key = base64_of(&spec.peer_public_key);
         let our_public_key = spec.public_key();
-        let tunnel = self.bring_up(self.request_deadline()).await?;
+        let tunnel = self.builder().bring_up(self.request_deadline()).await?;
         let handshake = WireGuardHandshake {
             endpoint,
             peer_public_key,
@@ -578,13 +637,10 @@ impl WireGuardTunnelProvider {
     /// on the same stack, rather than being discovered by a dial that then
     /// has to unwind.
     async fn tunnel(&self) -> Result<Arc<WgTunnel>, TunnelError> {
-        let current = {
-            let guard = self.tunnel.lock().await;
-            if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(TunnelError::Engine("tunnel provider stopped".into()));
-            }
-            guard.clone()
-        };
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(provider_stopped());
+        }
+        let current = self.current();
         let deadline = self.request_deadline();
         match current {
             Some(tunnel) if tunnel.health() == Health::Alive => Ok(tunnel),
@@ -595,7 +651,7 @@ impl WireGuardTunnelProvider {
 
     /// When a request that starts now must be done by.
     fn request_deadline(&self) -> tokio::time::Instant {
-        tokio::time::Instant::now() + self.spec.request_timeout
+        tokio::time::Instant::now() + self.settings.spec.request_timeout
     }
 
     /// Bring `suspect`'s session back by `deadline`, keeping its stack and
@@ -614,8 +670,8 @@ impl WireGuardTunnelProvider {
     ) -> Result<Arc<WgTunnel>, TunnelError> {
         if suspect.health() != Health::Dead {
             tracing::debug!(
-                proxy_config_id = self.spec.proxy_config_id.as_str(),
-                tunnel = self.spec.describe().as_str(),
+                proxy_config_id = self.settings.spec.proxy_config_id.as_str(),
+                tunnel = self.settings.spec.describe().as_str(),
                 "handshaking again with the WireGuard peer"
             );
             if suspect.rehandshake(deadline).await {
@@ -623,19 +679,19 @@ impl WireGuardTunnelProvider {
             }
             if suspect.health() != Health::Dead && !self.endpoint_moved(suspect, deadline).await {
                 return Err(TunnelError::WireGuardConnect {
-                    host: self.spec.endpoint_host.clone(),
-                    port: self.spec.endpoint_port,
+                    host: self.settings.spec.endpoint_host.clone(),
+                    port: self.settings.spec.endpoint_port,
                     detail: format!(
                         "the peer did not answer a new handshake within {}s; the tunnel stays up \
                          and keeps trying",
-                        self.spec.request_timeout.as_secs().max(1)
+                        self.settings.spec.request_timeout.as_secs().max(1)
                     ),
                 });
             }
         }
         tracing::debug!(
-            proxy_config_id = self.spec.proxy_config_id.as_str(),
-            tunnel = self.spec.describe().as_str(),
+            proxy_config_id = self.settings.spec.proxy_config_id.as_str(),
+            tunnel = self.settings.spec.describe().as_str(),
             "the WireGuard tunnel can no longer carry packets; bringing it up again"
         );
         self.rebuild(Some(suspect), deadline).await
@@ -644,7 +700,7 @@ impl WireGuardTunnelProvider {
     /// Whether the endpoint is a name that no longer resolves to the address
     /// `tunnel` sends to. A lookup that fails says nothing either way.
     async fn endpoint_moved(&self, tunnel: &WgTunnel, deadline: tokio::time::Instant) -> bool {
-        let host = self.spec.endpoint_host.trim();
+        let host = self.settings.spec.endpoint_host.trim();
         if host
             .trim_start_matches('[')
             .trim_end_matches(']')
@@ -653,36 +709,183 @@ impl WireGuardTunnelProvider {
         {
             return false;
         }
-        match self.resolve_endpoint(deadline).await {
+        match self.builder().resolve_endpoint(deadline).await {
             Ok(endpoints) => !endpoints.contains(&tunnel.endpoint),
             Err(_) => false,
         }
     }
 
-    /// Drop `stale` if it is still the current tunnel, and build a new one
-    /// by `deadline`. With no `stale`, build one only if there is none.
+    /// Drop `stale` if it is still the current tunnel, and have a new one by
+    /// `deadline`. With no `stale`, bring one up only if there is none.
+    ///
+    /// One bring-up serves every caller: one that finds a bring-up in flight
+    /// waits for it and takes its outcome, success or failure, rather than
+    /// starting another. One that comes after an outcome was delivered and
+    /// finds no tunnel starts a new bring-up at once. Each caller waits only
+    /// until its own `deadline`; the bring-up runs to the deadline of the
+    /// caller that started it.
     async fn rebuild(
         &self,
         stale: Option<&Arc<WgTunnel>>,
         deadline: tokio::time::Instant,
     ) -> Result<Arc<WgTunnel>, TunnelError> {
-        let mut guard = self.tunnel.lock().await;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(TunnelError::Engine("tunnel provider stopped".into()));
+        let (mut outcome, bounded, replaced) = {
+            let mut slot = self.slot.lock().expect("WireGuard tunnel slot");
+            if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(provider_stopped());
+            }
+            match &*slot {
+                Slot::Up(current)
+                    if stale.is_none_or(|stale| !Arc::ptr_eq(current, stale))
+                        && current.health() != Health::Dead =>
+                {
+                    // Another caller already brought one up; use theirs.
+                    return Ok(Arc::clone(current));
+                }
+                Slot::BringingUp(bring_up) => (
+                    bring_up.outcome.subscribe(),
+                    deadline < bring_up.deadline,
+                    None,
+                ),
+                Slot::Up(_) | Slot::Empty => {
+                    let bring_up =
+                        BringUp::start(self.builder(), Arc::downgrade(&self.slot), deadline)?;
+                    let outcome = bring_up.outcome.subscribe();
+                    let replaced = std::mem::replace(&mut *slot, Slot::BringingUp(bring_up));
+                    (outcome, false, Some(replaced))
+                }
+            }
+        };
+        // The tunnel replaced is torn down outside the lock.
+        drop(replaced);
+
+        // A caller whose deadline is no earlier than the bring-up's takes its
+        // outcome, whose failure says why; only one that must be done sooner
+        // gives up on its own.
+        let waited = if bounded {
+            tokio::time::timeout_at(deadline, outcome.wait_for(Option::is_some))
+                .await
+                .map(|waited| waited.map(|delivered| (*delivered).clone()))
+        } else {
+            Ok(outcome
+                .wait_for(Option::is_some)
+                .await
+                .map(|delivered| (*delivered).clone()))
+        };
+        match waited {
+            Ok(Ok(delivered)) => delivered.unwrap_or_else(|| Err(provider_stopped())),
+            // The bring-up ended without an outcome.
+            Ok(Err(_)) => Err(provider_stopped()),
+            Err(_) => Err(TunnelError::WireGuardConnect {
+                host: self.settings.spec.endpoint_host.clone(),
+                port: self.settings.spec.endpoint_port,
+                detail: "the tunnel was still coming up when this request ran out of time"
+                    .to_string(),
+            }),
         }
-        if let Some(current) = guard.as_ref()
-            && stale.is_none_or(|stale| !Arc::ptr_eq(current, stale))
-            && current.health() != Health::Dead
-        {
-            // Another caller already built one; use theirs.
-            return Ok(Arc::clone(current));
-        }
-        *guard = None;
-        let tunnel = Arc::new(self.bring_up(deadline).await?);
-        *guard = Some(Arc::clone(&tunnel));
-        Ok(tunnel)
+    }
+}
+
+impl BringUp {
+    /// Start bringing a tunnel up by `deadline`, on a task of its own on the
+    /// current runtime. The task puts the tunnel in `slot` only if the slot
+    /// still holds this bring-up.
+    fn start(
+        builder: TunnelBuilder,
+        slot: std::sync::Weak<std::sync::Mutex<Slot>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<Self>, TunnelError> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            TunnelError::Engine("a WireGuard tunnel needs a tokio runtime".to_string())
+        })?;
+        let outcome = Arc::new(tokio::sync::watch::Sender::new(None));
+        Ok(Arc::new_cyclic(|me| {
+            let task = runtime.spawn(Self::run(
+                builder,
+                slot,
+                me.clone(),
+                Arc::clone(&outcome),
+                deadline,
+            ));
+            BringUp {
+                outcome,
+                deadline,
+                abort: task.abort_handle(),
+                task: std::sync::Mutex::new(Some(task)),
+            }
+        }))
     }
 
+    async fn run(
+        builder: TunnelBuilder,
+        slot: std::sync::Weak<std::sync::Mutex<Slot>>,
+        me: std::sync::Weak<BringUp>,
+        outcome: Arc<tokio::sync::watch::Sender<Outcome>>,
+        deadline: tokio::time::Instant,
+    ) {
+        let result = builder.bring_up(deadline).await.map(Arc::new);
+        let Some(slot) = slot.upgrade() else {
+            // The provider is gone; so is anyone waiting.
+            return;
+        };
+        let mut slot = slot.lock().expect("WireGuard tunnel slot");
+        let ours = matches!(
+            &*slot,
+            Slot::BringingUp(current) if std::ptr::eq(Arc::as_ptr(current), me.as_ptr())
+        );
+        if !ours {
+            // Retired while it came up: whatever came up goes, and the
+            // waiters were already told.
+            drop(slot);
+            drop(result);
+            deliver(&outcome, Err(retired()));
+            return;
+        }
+        let now = match &result {
+            Ok(tunnel) => Slot::Up(Arc::clone(tunnel)),
+            Err(_) => Slot::Empty,
+        };
+        // Written and delivered under the lock, so a caller that finds the
+        // slot moved on never waits on an outcome not yet sent.
+        let replaced = std::mem::replace(&mut *slot, now);
+        deliver(&outcome, result);
+        drop(slot);
+        drop(replaced);
+    }
+}
+
+impl Drop for BringUp {
+    fn drop(&mut self) {
+        // A bring-up nobody holds any more (its provider dropped) stops.
+        self.abort.abort();
+    }
+}
+
+/// Deliver a bring-up's outcome; only the first is kept.
+fn deliver(
+    outcome: &tokio::sync::watch::Sender<Outcome>,
+    result: Result<Arc<WgTunnel>, TunnelError>,
+) {
+    let mut result = Some(result);
+    outcome.send_if_modified(|delivered| {
+        if delivered.is_none() {
+            *delivered = result.take();
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn provider_stopped() -> TunnelError {
+    TunnelError::Engine("tunnel provider stopped".into())
+}
+
+fn retired() -> TunnelError {
+    TunnelError::Engine("the tunnel was retired while it was coming up".into())
+}
+
+impl TunnelBuilder {
     /// Everything between "a validated spec" and "a tunnel that has shaken
     /// hands": resolve the endpoint, start the stack, build the device, prove
     /// the peer answers. Resolution and the handshake share one deadline.
@@ -693,7 +896,7 @@ impl WireGuardTunnelProvider {
     /// address must complete a handshake with the configured peer key, and
     /// nothing falls back to a direct connection.
     async fn bring_up(&self, deadline: tokio::time::Instant) -> Result<WgTunnel, TunnelError> {
-        self.spec.validate()?;
+        self.settings.spec.validate()?;
 
         let endpoints = self.resolve_endpoint(deadline).await?;
         let count = endpoints.len();
@@ -704,7 +907,7 @@ impl WireGuardTunnelProvider {
                 Ok(tunnel) => return Ok(tunnel),
                 Err(error @ TunnelError::WireGuardConnect { .. }) if index + 1 < count => {
                     tracing::debug!(
-                        proxy_config_id = self.spec.proxy_config_id.as_str(),
+                        proxy_config_id = self.settings.spec.proxy_config_id.as_str(),
                         endpoint = %endpoint,
                         error = %error,
                         "the WireGuard endpoint address did not answer; trying the next"
@@ -715,8 +918,8 @@ impl WireGuardTunnelProvider {
             }
         }
         Err(last.unwrap_or_else(|| TunnelError::WireGuardConnect {
-            host: self.spec.endpoint_host.clone(),
-            port: self.spec.endpoint_port,
+            host: self.settings.spec.endpoint_host.clone(),
+            port: self.settings.spec.endpoint_port,
             detail: "the endpoint name resolved to no addresses".to_string(),
         }))
     }
@@ -731,8 +934,10 @@ impl WireGuardTunnelProvider {
             TunnelError::Engine("a WireGuard tunnel needs a tokio runtime".to_string())
         })?;
         // A tuned tunnel's device and pump run on a thread of their own.
-        let worker = if self.download_tuning {
-            Some(worker::TunnelWorker::start(&self.spec.proxy_config_id)?)
+        let worker = if self.settings.download_tuning {
+            Some(worker::TunnelWorker::start(
+                &self.settings.spec.proxy_config_id,
+            )?)
         } else {
             None
         };
@@ -745,16 +950,16 @@ impl WireGuardTunnelProvider {
         // the carrier up from cold, which the carrier bounds by its own
         // timeouts; this tunnel's request timeout covers only its own
         // handshake.
-        let (datagram, carrier, mtu) = match &self.datagram {
-            None => (None, None, self.spec.mtu),
+        let (datagram, carrier, mtu) = match &self.settings.datagram {
+            None => (None, None, self.settings.spec.mtu),
             Some(transport) => {
                 let carrier = transport
                     .bind(endpoint)
                     .await
                     .map_err(|error| self.carrier_failure(error.to_string()))?;
                 let mtu = match carrier.link_mtu() {
-                    Some(link) => carried_mtu(self.spec.mtu, link, endpoint.ip())?,
-                    None => self.spec.mtu,
+                    Some(link) => carried_mtu(self.settings.spec.mtu, link, endpoint.ip())?,
+                    None => self.settings.spec.mtu,
                 };
                 let binding = transport::DatagramBinding {
                     transport: Arc::clone(transport),
@@ -765,18 +970,18 @@ impl WireGuardTunnelProvider {
             }
         };
 
-        let capture = self
-            .capture
-            .clone()
-            .and_then(|path| capture::Capture::start(path, &self.spec.proxy_config_id));
+        let capture =
+            self.settings.capture.clone().and_then(|path| {
+                capture::Capture::start(path, &self.settings.spec.proxy_config_id)
+            });
         let stack = WgStack::build_for_engine_captured(
             StackConfig {
-                addresses: self.spec.addresses.clone(),
-                dns_servers: self.spec.dns_servers.clone(),
+                addresses: self.settings.spec.addresses.clone(),
+                dns_servers: self.settings.spec.dns_servers.clone(),
                 mtu,
-                proxy_config_id: self.spec.proxy_config_id.clone(),
-                download_tuning: self.download_tuning,
-                max_sockets: stack::socket_cap(self.spec.max_sockets),
+                proxy_config_id: self.settings.spec.proxy_config_id.clone(),
+                download_tuning: self.settings.download_tuning,
+                max_sockets: stack::socket_cap(self.settings.spec.max_sockets),
             },
             capture,
         );
@@ -785,9 +990,13 @@ impl WireGuardTunnelProvider {
         // configured: nothing dials *us*. The socket is bound on the runtime
         // the engine runs on, whose reactor then serves it.
         let mut factory = transport::TunnelUdpFactory {
-            tuning: self.download_tuning,
-            bound: self.udp_factory.clone().map(|factory| (factory, endpoint)),
-            source: self.source.clone(),
+            tuning: self.settings.download_tuning,
+            bound: self
+                .settings
+                .udp_factory
+                .clone()
+                .map(|factory| (factory, endpoint)),
+            source: self.settings.source.clone(),
             datagram,
         };
         let params = os_socket_params(endpoint);
@@ -805,8 +1014,8 @@ impl WireGuardTunnelProvider {
             },
         };
         let (send, recv) = bound.map_err(|detail| TunnelError::WireGuardConnect {
-            host: self.spec.endpoint_host.clone(),
-            port: self.spec.endpoint_port,
+            host: self.settings.spec.endpoint_host.clone(),
+            port: self.settings.spec.endpoint_port,
             detail,
         })?;
 
@@ -816,14 +1025,14 @@ impl WireGuardTunnelProvider {
         // the first dial, and the point of waiting here is that a wrong key or
         // an unreachable endpoint surfaces as a connect error rather than as a
         // mysteriously slow first request.
-        let probe_spec = self.spec.clone();
+        let probe_spec = self.settings.spec.clone();
         let config = engine::EngineConfig {
-            private_key: StaticSecret::from(self.spec.private_key),
-            peer_public_key: PublicKey::from(self.spec.peer_public_key),
-            preshared_key: self.spec.preshared_key,
-            persistent_keepalive: self.spec.persistent_keepalive,
+            private_key: StaticSecret::from(self.settings.spec.private_key),
+            peer_public_key: PublicKey::from(self.settings.spec.peer_public_key),
+            preshared_key: self.settings.spec.preshared_key,
+            persistent_keepalive: self.settings.spec.persistent_keepalive,
             endpoint,
-            allowed: allowed_networks(&self.spec),
+            allowed: allowed_networks(&self.settings.spec),
             mtu,
             probe: Box::new(move || handshake_probe(&probe_spec)),
             own_thread: worker.is_some(),
@@ -835,55 +1044,56 @@ impl WireGuardTunnelProvider {
             engine::Engine::new(config, send, recv, Arc::clone(&status))
                 .run(Arc::clone(stack.shared()), Arc::clone(&shutdown)),
         );
-
-        let handshake_at = match self
-            .await_handshake(&stack, &status, &pump, probed, deadline)
-            .await
-        {
-            Ok(handshake_at) => handshake_at,
-            Err(error) => {
-                shutdown.notify_waiters();
-                pump.abort();
-                return Err(error);
-            }
-        };
-        let carrier_watch = carrier.as_ref().map(|carrier| {
-            let carrier = Arc::clone(carrier);
-            let pump = pump.abort_handle();
-            runtime.spawn(async move {
-                carrier.closed().await;
-                pump.abort();
-            })
-        });
-        tracing::info!(
-            proxy_config_id = self.spec.proxy_config_id.as_str(),
-            tunnel = self.spec.describe().as_str(),
-            handshake_ms = handshake_at.as_millis() as u64,
-            mtu,
-            carried = carrier.is_some(),
-            "brought up a WireGuard tunnel"
-        );
-
-        Ok(WgTunnel {
+        // The tunnel exists from here, so its drop stops the engine however
+        // this ends: a failed handshake, or this future dropped part way.
+        let mut tunnel = WgTunnel {
             stack,
             pump,
             engine: status,
             renewing: tokio::sync::Mutex::new(()),
             endpoint,
             shutdown,
-            handshake_at,
+            handshake_at: Duration::ZERO,
             carrier,
-            carrier_watch,
+            carrier_watch: None,
             runtime,
             worker,
-        })
+        };
+
+        tunnel.handshake_at = self
+            .await_handshake(
+                &tunnel.stack,
+                &tunnel.engine,
+                &tunnel.pump,
+                probed,
+                deadline,
+            )
+            .await?;
+        tunnel.carrier_watch = tunnel.carrier.as_ref().map(|carrier| {
+            let carrier = Arc::clone(carrier);
+            let pump = tunnel.pump.abort_handle();
+            tunnel.runtime.spawn(async move {
+                carrier.closed().await;
+                pump.abort();
+            })
+        });
+        tracing::info!(
+            proxy_config_id = self.settings.spec.proxy_config_id.as_str(),
+            tunnel = self.settings.spec.describe().as_str(),
+            handshake_ms = tunnel.handshake_at.as_millis() as u64,
+            mtu,
+            carried = tunnel.carrier.is_some(),
+            "brought up a WireGuard tunnel"
+        );
+
+        Ok(tunnel)
     }
 
     /// The tunnel beneath this one could not give it a socket.
     fn carrier_failure(&self, detail: String) -> TunnelError {
         TunnelError::WireGuardConnect {
-            host: self.spec.endpoint_host.clone(),
-            port: self.spec.endpoint_port,
+            host: self.settings.spec.endpoint_host.clone(),
+            port: self.settings.spec.endpoint_port,
             detail: format!("the tunnel beneath could not carry this one: {detail}"),
         }
     }
@@ -934,22 +1144,22 @@ impl WireGuardTunnelProvider {
         match waited {
             Ok(Some(handshake_at)) => Ok(handshake_at),
             Ok(None) => Err(TunnelError::WireGuardConnect {
-                host: self.spec.endpoint_host.clone(),
-                port: self.spec.endpoint_port,
+                host: self.settings.spec.endpoint_host.clone(),
+                port: self.settings.spec.endpoint_port,
                 detail: "the tunnel's network stack stopped before the handshake completed"
                     .to_string(),
             }),
             Err(_) => Err(TunnelError::WireGuardConnect {
-                host: self.spec.endpoint_host.clone(),
-                port: self.spec.endpoint_port,
+                host: self.settings.spec.endpoint_host.clone(),
+                port: self.settings.spec.endpoint_port,
                 detail: format!(
                     "the peer did not complete a handshake within {}s. WireGuard answers nothing \
                      it cannot authenticate, so this is what a wrong private key, a wrong peer \
                      public key, a wrong or missing preshared key and an unreachable endpoint all \
                      look like. Check that the server's `[Peer]` section lists this tunnel's \
                      public key ({}).",
-                    self.spec.request_timeout.as_secs().max(1),
-                    self.spec.public_key()
+                    self.settings.spec.request_timeout.as_secs().max(1),
+                    self.settings.spec.public_key()
                 ),
             }),
         }
@@ -966,13 +1176,16 @@ impl WireGuardTunnelProvider {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<SocketAddr>, TunnelError> {
-        let host = self.spec.endpoint_host.trim().to_string();
+        let host = self.settings.spec.endpoint_host.trim().to_string();
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(address) = bare.parse::<IpAddr>() {
-            return Ok(vec![SocketAddr::new(address, self.spec.endpoint_port)]);
+            return Ok(vec![SocketAddr::new(
+                address,
+                self.settings.spec.endpoint_port,
+            )]);
         }
 
-        let port = self.spec.endpoint_port;
+        let port = self.settings.spec.endpoint_port;
         let endpoints = |addresses: Vec<IpAddr>| {
             let endpoints: Vec<SocketAddr> = addresses
                 .into_iter()
@@ -989,7 +1202,7 @@ impl WireGuardTunnelProvider {
                 Ok(endpoints)
             }
         };
-        if let Some(transport) = &self.datagram {
+        if let Some(transport) = &self.settings.datagram {
             // Asked of the carrier, which may have to come up first and
             // bounds that and the lookup by its own timeouts.
             let addresses = transport.resolve(&host).await.map_err(|error| {
@@ -1004,7 +1217,7 @@ impl WireGuardTunnelProvider {
             })?;
             return endpoints(addresses);
         }
-        let Some(resolver) = &self.endpoint_resolver else {
+        let Some(resolver) = &self.settings.endpoint_resolver else {
             return Err(TunnelError::WireGuardConnect {
                 host: host.clone(),
                 port,
@@ -1027,7 +1240,9 @@ impl WireGuardTunnelProvider {
 
         endpoints(addresses)
     }
+}
 
+impl WireGuardTunnelProvider {
     /// A dial whose socket holds `buffers`, or the tunnel's default sizes
     /// when `None`.
     async fn dial_sized(
@@ -1038,7 +1253,7 @@ impl WireGuardTunnelProvider {
     ) -> Result<WgTcpStream, TunnelError> {
         let tunnel = self.tunnel().await.inspect_err(|error| {
             self.observer
-                .tunnel_dial_failed(&self.spec.proxy_config_id, &error.to_string());
+                .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error.to_string());
         })?;
 
         // One deadline covers the whole dial: resolution, every address, and
@@ -1058,7 +1273,7 @@ impl WireGuardTunnelProvider {
         let first_deadline = if recently_shaken {
             deadline
         } else {
-            tokio::time::Instant::now() + self.spec.request_timeout / 2
+            tokio::time::Instant::now() + self.settings.spec.request_timeout / 2
         };
         let heard = tunnel.engine.heard();
         let outcome = match self
@@ -1073,7 +1288,7 @@ impl WireGuardTunnelProvider {
             Err(DialFailure::Tunnel(first)) if recently_shaken => Err(first),
             Err(DialFailure::Tunnel(first)) => {
                 tracing::debug!(
-                    proxy_config_id = self.spec.proxy_config_id.as_str(),
+                    proxy_config_id = self.settings.spec.proxy_config_id.as_str(),
                     error = %first,
                     "the WireGuard tunnel carried nothing back; handshaking again once"
                 );
@@ -1090,12 +1305,12 @@ impl WireGuardTunnelProvider {
         match outcome {
             Ok(stream) => {
                 self.observer
-                    .tunnel_dial_succeeded(&self.spec.proxy_config_id);
+                    .tunnel_dial_succeeded(&self.settings.spec.proxy_config_id);
                 Ok(stream)
             }
             Err(error) => {
                 self.observer
-                    .tunnel_dial_failed(&self.spec.proxy_config_id, &error.to_string());
+                    .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error.to_string());
                 Err(error)
             }
         }
@@ -1213,7 +1428,7 @@ impl TunnelProvider for WireGuardTunnelProvider {
     }
 
     fn source_address(&self) -> Option<std::net::SocketAddr> {
-        *self.source.lock().expect("WireGuard source")
+        *self.settings.source.lock().expect("WireGuard source")
     }
 
     async fn shutdown(&self) {
@@ -1222,14 +1437,37 @@ impl TunnelProvider for WireGuardTunnelProvider {
         self.retire().await;
     }
     async fn retire(&self) {
-        if let Some(tunnel) = self.tunnel.lock().await.take() {
-            tunnel.shutdown.notify_waiters();
-            tunnel.pump.abort();
-            if let Some(watch) = &tunnel.carrier_watch {
-                watch.abort();
+        let taken = std::mem::replace(
+            &mut *self.slot.lock().expect("WireGuard tunnel slot"),
+            Slot::Empty,
+        );
+        match taken {
+            Slot::Empty => {}
+            Slot::Up(tunnel) => {
+                tunnel.shutdown.notify_waiters();
+                tunnel.pump.abort();
+                if let Some(watch) = &tunnel.carrier_watch {
+                    watch.abort();
+                }
+                if let Ok(mut tunnel) = Arc::try_unwrap(tunnel) {
+                    let _ = (&mut tunnel.pump).await;
+                }
             }
-            if let Ok(mut tunnel) = Arc::try_unwrap(tunnel) {
-                let _ = (&mut tunnel.pump).await;
+            // A bring-up in flight ends now, and so does what it built:
+            // dropping its task drops the tunnel, which stops the engine.
+            // Its waiters fail at once.
+            Slot::BringingUp(bring_up) => {
+                bring_up.abort.abort();
+                let error = if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                    provider_stopped()
+                } else {
+                    retired()
+                };
+                deliver(&bring_up.outcome, Err(error));
+                let task = bring_up.task.lock().expect("bring-up task").take();
+                if let Some(task) = task {
+                    let _ = task.await;
+                }
             }
         }
     }
@@ -1241,7 +1479,7 @@ impl TunnelProvider for WireGuardTunnelProvider {
     }
 
     fn describe(&self) -> String {
-        self.spec.describe()
+        self.settings.spec.describe()
     }
 }
 

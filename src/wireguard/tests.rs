@@ -1815,12 +1815,7 @@ async fn accepts_from_the_peer(
 
 /// The provider's current tunnel.
 async fn current_tunnel(provider: &WireGuardTunnelProvider) -> Arc<super::WgTunnel> {
-    provider
-        .tunnel
-        .lock()
-        .await
-        .clone()
-        .expect("a current tunnel")
+    provider.current().expect("a current tunnel")
 }
 
 /// A tunnel whose last handshake is older than `RECENT_HANDSHAKE` and that
@@ -2360,4 +2355,253 @@ async fn an_oversized_carried_datagram_is_skipped_without_a_rest() {
     );
     assert!(!tunnel.engine.is_stopped());
     provider.shutdown().await;
+}
+
+/// How many sockets `factory` has bound: one for each bring-up attempt.
+fn binds(factory: &LoopbackUdpFactory) -> usize {
+    factory.0.lock().expect("peers").len()
+}
+
+/// Wait, without the clock moving, until `done` says so. The loop keeps the
+/// runtime busy, so the paused clock cannot advance under it.
+async fn until_without_time(mut done: impl FnMut() -> bool) {
+    while !done() {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A provider whose tunnel reaches `peer` through `relay`, binding its
+/// sockets through a factory that counts them.
+fn counted_provider(
+    peer: &WireGuardTestPeer,
+    relay: &InitiationRelay,
+    id: &str,
+    request_timeout: Duration,
+) -> (Arc<WireGuardTunnelProvider>, Arc<LoopbackUdpFactory>) {
+    let mut spec = relayed_spec(peer, relay, id);
+    spec.request_timeout = request_timeout;
+    let factory = Arc::new(LoopbackUdpFactory::default());
+    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
+        .with_udp_factory(factory.clone());
+    (Arc::new(provider), factory)
+}
+
+/// Callers that arrive while a bring-up is in flight wait for it and take
+/// its failure, and a caller after that failure starts a new one at once.
+#[tokio::test(start_paused = true)]
+async fn callers_share_one_bring_up_and_its_failure_and_the_next_starts_another() {
+    let peer = WireGuardTestPeer::start().await;
+    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
+    let (provider, factory) = counted_provider(
+        &peer,
+        &relay,
+        "proxy-shared-failure",
+        Duration::from_secs(4),
+    );
+
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let provider = Arc::clone(&provider);
+        callers.spawn(async move { provider.prepare().await });
+    }
+    while let Some(outcome) = callers.join_next().await {
+        let error = outcome
+            .expect("caller")
+            .expect_err("a silent peer does not come up");
+        assert!(
+            matches!(&error, TunnelError::WireGuardConnect { detail, .. }
+                if detail.contains("did not complete a handshake")),
+            "every caller gets the bring-up's own failure: {error}"
+        );
+    }
+    assert_eq!(binds(&factory), 1, "one bring-up for all eight callers");
+
+    let after = tokio::time::Instant::now();
+    let next = {
+        let provider = Arc::clone(&provider);
+        tokio::spawn(async move { provider.prepare().await })
+    };
+    until_without_time(|| binds(&factory) == 2).await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        after,
+        "the next bring-up starts at once"
+    );
+    next.await.expect("caller").expect_err("still silent");
+    provider.shutdown().await;
+}
+
+/// Callers that arrive together against a live peer share one tunnel.
+#[tokio::test(start_paused = true)]
+async fn callers_against_a_live_peer_share_one_tunnel() {
+    let peer = WireGuardTestPeer::start().await;
+    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let (provider, factory) = counted_provider(
+        &peer,
+        &relay,
+        "proxy-shared-tunnel",
+        Duration::from_secs(10),
+    );
+
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let provider = Arc::clone(&provider);
+        callers.spawn(async move { provider.tunnel().await });
+    }
+    let mut tunnels = Vec::new();
+    while let Some(outcome) = callers.join_next().await {
+        tunnels.push(outcome.expect("caller").expect("the tunnel comes up"));
+    }
+    assert!(
+        tunnels
+            .iter()
+            .all(|tunnel| Arc::ptr_eq(tunnel, &tunnels[0])),
+        "every caller has the same tunnel"
+    );
+    assert!(Arc::ptr_eq(&current_tunnel(&provider).await, &tunnels[0]));
+    assert_eq!(binds(&factory), 1);
+    assert_eq!(relay.initiations().len(), 1);
+    provider.shutdown().await;
+}
+
+/// A retire during a bring-up returns at once, its waiters fail at once,
+/// and nothing the bring-up started is left running.
+#[tokio::test(start_paused = true)]
+async fn a_retire_during_a_bring_up_ends_it_and_fails_its_waiters() {
+    let peer = WireGuardTestPeer::start().await;
+    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
+    let (provider, factory) = counted_provider(
+        &peer,
+        &relay,
+        "proxy-retire-bring-up",
+        Duration::from_secs(10),
+    );
+    let baseline = alive_tasks();
+
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let provider = Arc::clone(&provider);
+        callers.spawn(async move { provider.prepare().await });
+    }
+    until_without_time(|| !relay.initiations().is_empty()).await;
+    let retired_at = tokio::time::Instant::now();
+    provider.retire().await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        retired_at,
+        "the retire returns at once"
+    );
+
+    while let Some(outcome) = callers.join_next().await {
+        let error = outcome.expect("caller").expect_err("retired");
+        assert!(error.to_string().contains("retired"), "{error}");
+    }
+    assert_eq!(
+        tokio::time::Instant::now(),
+        retired_at,
+        "the waiters fail at once"
+    );
+    assert!(provider.current().is_none());
+    until_tasks_return_to(baseline).await;
+    assert_eq!(tokio::time::Instant::now(), retired_at);
+    assert_eq!(binds(&factory), 1);
+
+    // A retire leaves the provider usable: the next caller starts afresh.
+    let next = {
+        let provider = Arc::clone(&provider);
+        tokio::spawn(async move { provider.prepare().await })
+    };
+    until_without_time(|| binds(&factory) == 2).await;
+    next.abort();
+    provider.shutdown().await;
+}
+
+/// A caller whose own deadline comes before the bring-up's fails at that
+/// deadline, and the bring-up carries on and comes up for the others.
+#[tokio::test(start_paused = true)]
+async fn a_caller_with_a_shorter_deadline_fails_at_it_and_the_bring_up_goes_on() {
+    let peer = WireGuardTestPeer::start().await;
+    // The first initiation is lost; the resend at 1 s is answered.
+    let relay = InitiationRelay::start(peer.endpoint(), 1).await;
+    let (provider, factory) =
+        counted_provider(&peer, &relay, "proxy-short-waiter", Duration::from_secs(10));
+
+    let starter = {
+        let provider = Arc::clone(&provider);
+        tokio::spawn(async move { provider.prepare().await })
+    };
+    until_without_time(|| binds(&factory) == 1).await;
+    let short = tokio::time::Instant::now() + Duration::from_millis(500);
+    let Err(error) = provider.rebuild(None, short).await else {
+        panic!("the bring-up is not done by then");
+    };
+    assert_eq!(tokio::time::Instant::now(), short);
+    assert!(
+        matches!(&error, TunnelError::WireGuardConnect { detail, .. }
+            if detail.contains("still coming up")),
+        "{error}"
+    );
+
+    starter
+        .await
+        .expect("starter")
+        .expect("the bring-up comes up for the caller that waits");
+    assert_eq!(binds(&factory), 1, "the same bring-up");
+    assert!(provider.current().is_some());
+    provider.shutdown().await;
+}
+
+/// A caller whose future is dropped part way leaves the shared bring-up
+/// running for the others, and once that bring-up fails nothing it
+/// started is left running.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_caller_leaves_the_bring_up_to_the_others_and_nothing_behind() {
+    let peer = WireGuardTestPeer::start().await;
+    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
+    let (provider, factory) = counted_provider(
+        &peer,
+        &relay,
+        "proxy-dropped-caller",
+        Duration::from_secs(4),
+    );
+    let baseline = alive_tasks();
+
+    let dropped = {
+        let provider = Arc::clone(&provider);
+        tokio::spawn(async move { provider.prepare().await })
+    };
+    until_without_time(|| !relay.initiations().is_empty()).await;
+    dropped.abort();
+    assert!(dropped.await.expect_err("aborted").is_cancelled());
+
+    let error = provider
+        .prepare()
+        .await
+        .expect_err("the shared bring-up still fails");
+    assert!(
+        error.to_string().contains("did not complete a handshake"),
+        "{error}"
+    );
+    assert_eq!(binds(&factory), 1, "joined, not started again");
+    until_tasks_return_to(baseline).await;
+}
+
+/// A health probe whose future is dropped while its handshake is under way
+/// stops the engine it started, with no time passing.
+#[tokio::test(start_paused = true)]
+async fn a_probe_dropped_part_way_leaves_no_engine_running() {
+    let peer = WireGuardTestPeer::start().await;
+    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
+    let spec = relayed_spec(&peer, &relay, "proxy-dropped-probe");
+    let baseline = alive_tasks();
+
+    let probe = tokio::spawn(async move {
+        WireGuardTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver)).await
+    });
+    until_without_time(|| !relay.initiations().is_empty()).await;
+    let dropped_at = tokio::time::Instant::now();
+    probe.abort();
+    assert!(probe.await.expect_err("aborted").is_cancelled());
+    until_tasks_return_to(baseline).await;
+    assert_eq!(tokio::time::Instant::now(), dropped_at);
 }
