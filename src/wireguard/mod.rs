@@ -346,8 +346,16 @@ struct Settings {
     udp_factory: Option<Arc<dyn crate::endpoint::UdpSocketFactory>>,
     datagram: Option<Arc<dyn DatagramTransport>>,
     endpoint_resolver: Option<Arc<dyn crate::endpoint::EndpointResolver>>,
+    bring_up_scope: Option<BringUpScope>,
     source: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
 }
+
+/// The work of one bring-up, as [`BringUpScope`] is handed it.
+pub type BringUpWork = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Wraps the work of a bring-up
+/// ([`WireGuardTunnelProvider::with_bring_up_scope`]).
+pub type BringUpScope = Arc<dyn Fn(BringUpWork) -> BringUpWork + Send + Sync>;
 
 /// Brings tunnels up from a provider's [`Settings`].
 #[derive(Clone)]
@@ -408,6 +416,7 @@ impl WireGuardTunnelProvider {
                 udp_factory: None,
                 datagram: None,
                 endpoint_resolver: None,
+                bring_up_scope: None,
                 source: Arc::new(std::sync::Mutex::new(None)),
             }),
             observer,
@@ -466,6 +475,20 @@ impl WireGuardTunnelProvider {
         resolver: Arc<dyn crate::endpoint::EndpointResolver>,
     ) -> Self {
         Arc::make_mut(&mut self.settings).endpoint_resolver = Some(resolver);
+        self
+    }
+
+    /// Run each bring-up inside what `scope` returns.
+    ///
+    /// A tunnel is brought up on a task of its own, shared by every caller
+    /// waiting for it, so nothing task-local to the caller reaches the
+    /// endpoint resolver, the UDP factory or the transport beneath. `scope`
+    /// is called on the task of the caller that starts a bring-up, where it
+    /// can read that caller's task-local state, and the future it returns is
+    /// what the bring-up's task runs. It must run the work it is handed to
+    /// completion.
+    pub fn with_bring_up_scope(mut self, scope: BringUpScope) -> Self {
+        Arc::make_mut(&mut self.settings).bring_up_scope = Some(scope);
         self
     }
 
@@ -799,14 +822,20 @@ impl BringUp {
             TunnelError::Engine("a WireGuard tunnel needs a tokio runtime".to_string())
         })?;
         let outcome = Arc::new(tokio::sync::watch::Sender::new(None));
+        let scope = builder.settings.bring_up_scope.clone();
         Ok(Arc::new_cyclic(|me| {
-            let task = runtime.spawn(Self::run(
+            let work: BringUpWork = Box::pin(Self::run(
                 builder,
                 slot,
                 me.clone(),
                 Arc::clone(&outcome),
                 deadline,
             ));
+            // Called here, on the starting caller's task.
+            let task = runtime.spawn(match scope {
+                Some(scope) => scope(work),
+                None => work,
+            });
             BringUp {
                 outcome,
                 deadline,

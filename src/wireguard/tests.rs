@@ -233,6 +233,78 @@ async fn an_endpoint_name_is_resolved_by_the_injected_resolver() {
     assert_eq!(resolver.asked(), vec!["vpn.endpoint.test".to_string()]);
 }
 
+tokio::task_local! {
+    static CALLER: &'static str;
+}
+
+/// Answers every name with one address, and keeps what [`CALLER`] was on
+/// the task that asked.
+struct AskedBy {
+    address: IpAddr,
+    callers: std::sync::Mutex<Vec<Option<&'static str>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::endpoint::EndpointResolver for AskedBy {
+    async fn resolve(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+        self.callers
+            .lock()
+            .expect("callers")
+            .push(CALLER.try_with(|caller| *caller).ok());
+        Ok(vec![self.address])
+    }
+}
+
+/// A bring-up runs on a task of its own, so the resolver sees none of the
+/// starting caller's task-local state unless a scope carries it over; with
+/// one, it sees the state of the caller that started the bring-up.
+#[tokio::test]
+async fn a_bring_up_scope_carries_the_starting_callers_task_state_to_the_resolver() {
+    let peer = WireGuardTestPeer::start().await;
+    let mut spec = peer.client_spec("proxy-bring-up-scope");
+    let address = spec.endpoint_host.parse::<IpAddr>().expect("peer address");
+    spec.endpoint_host = "vpn.endpoint.test".to_string();
+    let provider_with = |scope: Option<super::BringUpScope>| {
+        let resolver = Arc::new(AskedBy {
+            address,
+            callers: std::sync::Mutex::new(Vec::new()),
+        });
+        let provider = WireGuardTunnelProvider::new(spec.clone(), Arc::new(NoopTunnelObserver))
+            .with_endpoint_resolver(resolver.clone());
+        let provider = match scope {
+            Some(scope) => provider.with_bring_up_scope(scope),
+            None => provider,
+        };
+        (provider, resolver)
+    };
+
+    let (bare, asked) = provider_with(None);
+    CALLER
+        .scope(
+            "first",
+            bare.dial(&TEST_PEER_ADDRESS.to_string(), peer.http_port()),
+        )
+        .await
+        .expect("dial");
+    assert_eq!(*asked.callers.lock().expect("callers"), [None]);
+    bare.shutdown().await;
+
+    let carry: super::BringUpScope = Arc::new(|work| match CALLER.try_with(|caller| *caller) {
+        Ok(caller) => Box::pin(CALLER.scope(caller, work)),
+        Err(_) => work,
+    });
+    let (scoped, asked) = provider_with(Some(carry));
+    CALLER
+        .scope(
+            "first",
+            scoped.dial(&TEST_PEER_ADDRESS.to_string(), peer.http_port()),
+        )
+        .await
+        .expect("dial");
+    assert_eq!(*asked.callers.lock().expect("callers"), [Some("first")]);
+    scoped.shutdown().await;
+}
+
 #[tokio::test]
 async fn an_endpoint_written_as_an_address_is_never_resolved() {
     let peer = WireGuardTestPeer::start().await;
