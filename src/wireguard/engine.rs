@@ -26,7 +26,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -121,21 +121,63 @@ pub(crate) struct EngineConfig {
 }
 
 /// What the rest of the tunnel can see of, and ask of, a running engine.
+///
+/// The engine writes it at most once per pass and once per handshake, so
+/// reading it costs the engine nothing.
 #[derive(Default)]
 pub(crate) struct EngineStatus {
     /// When a handshake last established a session.
     last_handshake: Mutex<Option<std::time::Instant>>,
+    /// How many handshakes have established a session.
+    handshakes: AtomicU64,
+    /// How many passes of the engine took in anything the peer
+    /// authenticated: data, a keepalive, a handshake message or a cookie
+    /// reply. The proof that the tunnel itself still carries packets.
+    heard: AtomicU64,
+    /// Rung on every handshake and when the engine stops.
+    changed: Notify,
+    /// Set once the engine has stopped, however it stopped.
+    stopped: AtomicBool,
     /// Set to have the engine drop its handshake state and initiate afresh.
     restart: AtomicBool,
+    /// Set to have the engine initiate a new handshake on its current
+    /// session state, keeping the session it has until the new one is up.
+    rekey: AtomicBool,
+    /// Set to have the engine forget its sessions, as gotatun does when a
+    /// session expires.
+    #[cfg(test)]
+    forget: AtomicBool,
+    /// How much older than the clock says every recorded time is.
+    #[cfg(test)]
+    skew: Mutex<Duration>,
 }
 
 impl EngineStatus {
     /// How long ago a handshake last established a session, if one ever has.
     pub(crate) fn last_handshake_age(&self) -> Option<Duration> {
-        self.last_handshake
-            .lock()
-            .expect("tunnel handshake time")
-            .map(|at| at.elapsed())
+        let at = (*self.last_handshake.lock().expect("tunnel handshake time"))?;
+        #[cfg(test)]
+        let at = at
+            .checked_sub(*self.skew.lock().expect("tunnel clock skew"))
+            .unwrap_or(at);
+        Some(at.elapsed())
+    }
+
+    /// How many handshakes have established a session.
+    pub(crate) fn handshakes(&self) -> u64 {
+        self.handshakes.load(Ordering::Acquire)
+    }
+
+    /// A count that grows whenever the engine takes in anything the peer
+    /// authenticated. Compare two readings to learn whether the tunnel
+    /// carried anything in between.
+    pub(crate) fn heard(&self) -> u64 {
+        self.heard.load(Ordering::Acquire)
+    }
+
+    /// Whether the engine has stopped.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// Ask the engine to start over with fresh handshake state and initiate
@@ -146,9 +188,81 @@ impl EngineStatus {
         stack.wake();
     }
 
+    /// Ask the engine to initiate a new handshake on the session state it
+    /// has, as a rekey does: the cookie, the packets waiting for a session
+    /// and the current session, if it has one, all stay. `stack` is the
+    /// engine's stack, rung so the engine acts on the next pass.
+    pub(crate) fn rekey(&self, stack: &StackShared) {
+        self.rekey.store(true, Ordering::Release);
+        stack.wake();
+    }
+
+    /// Wait until a handshake beyond the first `after` has established a
+    /// session, or the engine stops, or `deadline` passes. Whether there was
+    /// such a handshake.
+    pub(crate) async fn await_handshake_after(
+        &self,
+        after: u64,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let waited = tokio::time::timeout_at(deadline, async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                // Registered before the check, so a handshake between the
+                // check and the wait still wakes it.
+                changed.as_mut().enable();
+                if self.handshakes() > after {
+                    return true;
+                }
+                if self.is_stopped() {
+                    return false;
+                }
+                changed.await;
+            }
+        })
+        .await;
+        waited.unwrap_or(false)
+    }
+
+    /// Make every recorded time read `by` older.
+    #[cfg(test)]
+    pub(crate) fn age(&self, by: Duration) {
+        *self.skew.lock().expect("tunnel clock skew") += by;
+    }
+
+    /// Ask the engine to forget its sessions and keys, as gotatun does once
+    /// a session has gone unrenewed past its expiry, without initiating.
+    #[cfg(test)]
+    pub(crate) fn forget(&self, stack: &StackShared) {
+        self.forget.store(true, Ordering::Release);
+        stack.wake();
+    }
+
     fn handshook(&self) {
         *self.last_handshake.lock().expect("tunnel handshake time") =
             Some(std::time::Instant::now());
+        #[cfg(test)]
+        {
+            *self.skew.lock().expect("tunnel clock skew") = Duration::ZERO;
+        }
+        self.handshakes.fetch_add(1, Ordering::AcqRel);
+        self.changed.notify_waiters();
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+}
+
+/// Marks the engine's status stopped when the engine ends, however it ends:
+/// returning, panicking or its task being aborted.
+struct StopStatusOnExit(Arc<EngineStatus>);
+
+impl Drop for StopStatusOnExit {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 
@@ -171,6 +285,11 @@ pub(crate) struct Engine {
     /// Whether the current [`Tunn`] took in a cookie reply: the peer is
     /// under load and answers only an initiation that carries the cookie.
     cookie: bool,
+    /// Whether this pass took in anything the peer authenticated.
+    heard: bool,
+    /// When a session gotatun gave up on is to be handshaken for again; see
+    /// [`Engine::run_timers`].
+    revive_at: Option<tokio::time::Instant>,
 }
 
 impl Engine {
@@ -199,6 +318,20 @@ impl Engine {
             initiated: None,
             round_trip: None,
             cookie: false,
+            heard: false,
+            revive_at: None,
+        }
+    }
+
+    /// Initiate a new handshake on the current [`Tunn`], as
+    /// [`EngineStatus::rekey`] asks. gotatun starts a new handshake whatever
+    /// state it is in, an expired one included, and keeps the current session
+    /// until the new one replaces it.
+    fn rekey(&mut self, wire: &mut Vec<(Packet, SocketAddr)>) {
+        if let Some(initiation) = self.tunn.format_handshake_initiation(true) {
+            let initiation = WgKind::HandshakeInit(initiation);
+            self.note_sent(&initiation);
+            wire.push((initiation.into(), self.config.endpoint));
         }
     }
 
@@ -237,6 +370,7 @@ impl Engine {
     /// aborted. The stack is marked stopped however this ends.
     pub(crate) async fn run(mut self, shared: Arc<StackShared>, shutdown: Arc<Notify>) {
         let _stop = shared.stop_on_exit();
+        let _stop_status = StopStatusOnExit(Arc::clone(&self.status));
         let mut pool = PacketBufPool::new(RECEIVE_BUFFERS);
         let mut recv_batch = RecvBatch::default();
         let mut datagrams: Vec<(Packet, SocketAddr)> = Vec::with_capacity(RECEIVE_BUFFERS);
@@ -254,10 +388,17 @@ impl Engine {
             if self.status.restart.swap(false, Ordering::AcqRel) {
                 self.restart(&mut wire);
             }
+            #[cfg(test)]
+            if self.status.forget.swap(false, Ordering::AcqRel) {
+                self.tunn.reset();
+            }
+            if self.status.rekey.swap(false, Ordering::AcqRel) {
+                self.rekey(&mut wire);
+            }
             let now = tokio::time::Instant::now();
             if now >= next_tick {
                 next_tick = now + TIMER_TICK;
-                self.run_timers(&mut wire);
+                self.run_timers(now, &mut wire);
             }
 
             let delay = shared.peek_stack(|stack| stack.pass(&mut inbound, &mut outbound));
@@ -344,6 +485,9 @@ impl Engine {
                 }
             }
             arrivals.note(taken, tokio::time::Instant::now());
+            if std::mem::take(&mut self.heard) {
+                self.status.heard.fetch_add(1, Ordering::AcqRel);
+            }
         }
 
         let (dropped, overrun) = shared.peek_stack(|stack| stack.drop_counts());
@@ -364,13 +508,36 @@ impl Engine {
 
     /// Run the protocol timers once: keepalives, rekeys, handshake retries
     /// and the expiry of old sessions.
-    fn run_timers(&mut self, wire: &mut Vec<(Packet, SocketAddr)>) {
+    ///
+    /// gotatun gives a handshake up after `REKEY_ATTEMPT_TIME` of unanswered
+    /// retries, and a session after three times `REJECT_AFTER_TIME` without
+    /// a new one. From then on its timers do nothing at all, persistent
+    /// keepalives included, until a packet is sent. A tunnel with a
+    /// persistent keepalive keeps trying instead, as kernel WireGuard's
+    /// keepalive does: once per keepalive interval it initiates a new
+    /// handshake on the same [`Tunn`], so a peer that comes back is reached
+    /// again without anything having to be sent through the tunnel first.
+    fn run_timers(&mut self, now: tokio::time::Instant, wire: &mut Vec<(Packet, SocketAddr)>) {
         match self.tunn.update_timers() {
             Ok(Some(packet)) => {
+                self.revive_at = None;
                 self.note_sent(&packet);
                 wire.push((packet.into(), self.config.endpoint));
             }
-            Ok(None) | Err(WireGuardError::ConnectionExpired) => {}
+            Ok(None) => self.revive_at = None,
+            Err(WireGuardError::ConnectionExpired) => {
+                let Some(interval) = self.config.persistent_keepalive.filter(|secs| *secs > 0)
+                else {
+                    return;
+                };
+                let due = *self
+                    .revive_at
+                    .get_or_insert(now + Duration::from_secs(u64::from(interval)));
+                if now >= due {
+                    self.revive_at = None;
+                    self.rekey(wire);
+                }
+            }
             Err(error) => tracing::debug!(?error, "the tunnel's timers failed"),
         }
     }
@@ -416,9 +583,13 @@ impl Engine {
         match self.tunn.handle_incoming_packet(message) {
             // gotatun answers an accepted cookie reply with `Done`, and one
             // it could not open with `Err`.
-            TunnResult::Done if cookie => self.cookie = true,
+            TunnResult::Done if cookie => {
+                self.cookie = true;
+                self.heard = true;
+            }
             TunnResult::Done | TunnResult::Err(_) => {}
             TunnResult::WriteToNetwork(answer) => {
+                self.heard = true;
                 if handshake {
                     self.status.handshook();
                 }
@@ -431,6 +602,7 @@ impl Engine {
                 }
             }
             TunnResult::WriteToTunnel(packet) => {
+                self.heard = true;
                 // An empty packet is a keepalive.
                 if packet.is_empty() {
                     return;

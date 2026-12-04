@@ -8,8 +8,10 @@ use crate::error::TunnelError;
 /// The one operator-facing sentence about private keys. It lives here, next to
 /// the parser that enforces it, so the connect path and the health probe say
 /// exactly the same thing, and so the web form can echo it as help text.
-pub const ED25519_ONLY_PRIVATE_KEY_MESSAGE: &str = "only Ed25519 private keys are supported; generate one with \
-     `ssh-keygen -t ed25519` and paste the OpenSSH private key";
+///
+/// The name predates ML-DSA support and is kept so callers do not break.
+pub const ED25519_ONLY_PRIVATE_KEY_MESSAGE: &str = "only Ed25519 and ssh-mldsa44-ed25519 private keys \
+     are supported; generate one with `ssh-keygen -t ed25519` and paste the OpenSSH private key";
 
 /// A byte stream to somewhere on the far side of a tunnel.
 ///
@@ -120,7 +122,7 @@ pub struct TunnelSpec {
     pub port: u16,
     /// SSH username.
     pub username: String,
-    /// Required OpenSSH-format Ed25519 private key.
+    /// Required OpenSSH-format Ed25519 or `ssh-mldsa44-ed25519` private key.
     pub private_key_pem: String,
     /// Passphrase for that key, when it has one.
     pub private_key_passphrase: Option<String>,

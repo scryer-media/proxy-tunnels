@@ -12,13 +12,18 @@
 //! forward, so "the origin was reached" and "the origin was reached through the
 //! tunnel" are different assertions.
 //!
-//! The keys below are fixed test material generated with `ssh-keygen -t
-//! ed25519`. They are public test fixtures, protect nothing, and are never used
-//! outside `cfg(test)` / the `test-support` feature.
+//! The Ed25519 keys below are fixed test material generated with `ssh-keygen
+//! -t ed25519`. The `ssh-mldsa44-ed25519` keys are derived in-process from
+//! fixed synthetic seeds. All of them are public test fixtures, protect
+//! nothing, and are never used outside `cfg(test)` / the `test-support`
+//! feature.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::ssh_key::private::{KeypairData, MlDsa44Ed25519Keypair};
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelOpenFailure};
@@ -87,11 +92,66 @@ ZWwtdGVzdC1lY2RzYQECAwQFBgc=
 -----END OPENSSH PRIVATE KEY-----
 ";
 
+/// An `ssh-mldsa44-ed25519` key derived from a fixed synthetic seed, as an
+/// unencrypted OpenSSH private key.
+pub fn mldsa_test_key_pem(seed: u8, comment: &str) -> String {
+    let keypair = MlDsa44Ed25519Keypair::from_seeds(&[seed; 64]).expect("ML-DSA test key");
+    PrivateKey::new(KeypairData::from(keypair), comment)
+        .expect("ML-DSA test key")
+        .to_openssh(LineEnding::LF)
+        .expect("ML-DSA test key encodes")
+        .to_string()
+}
+
+/// `ssh-keygen -lf`-style `SHA256:<base64>` fingerprint of a test private
+/// key's public half.
+pub fn fingerprint_of_pem(pem: &str) -> String {
+    russh::keys::decode_secret_key(pem, None)
+        .expect("test key parses")
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string()
+}
+
+/// An `ssh-mldsa44-ed25519` host key for the double.
+pub static HOST_MLDSA_PEM: LazyLock<String> =
+    LazyLock::new(|| mldsa_test_key_pem(0x51, "scryer-tunnel-test-host-mldsa"));
+
+/// A second `ssh-mldsa44-ed25519` host key, for proving a changed one is
+/// refused.
+pub static OTHER_HOST_MLDSA_PEM: LazyLock<String> =
+    LazyLock::new(|| mldsa_test_key_pem(0x52, "scryer-tunnel-test-other-host-mldsa"));
+
+/// An `ssh-mldsa44-ed25519` client identity, unencrypted.
+pub static CLIENT_MLDSA_PEM: LazyLock<String> =
+    LazyLock::new(|| mldsa_test_key_pem(0x53, "scryer-tunnel-test-client-mldsa"));
+
+/// Passphrase for [`CLIENT_MLDSA_PEM_WITH_PASSPHRASE`].
+pub const CLIENT_MLDSA_PEM_PASSPHRASE: &str = "battery staple";
+
+/// The same client identity as [`CLIENT_MLDSA_PEM`], protected with
+/// [`CLIENT_MLDSA_PEM_PASSPHRASE`].
+pub static CLIENT_MLDSA_PEM_WITH_PASSPHRASE: LazyLock<String> = LazyLock::new(|| {
+    russh::keys::decode_secret_key(&CLIENT_MLDSA_PEM, None)
+        .expect("ML-DSA test key parses")
+        .encrypt(
+            &mut russh::keys::key::safe_rng(),
+            CLIENT_MLDSA_PEM_PASSPHRASE,
+        )
+        .expect("ML-DSA test key encrypts")
+        .to_openssh(LineEnding::LF)
+        .expect("ML-DSA test key encodes")
+        .to_string()
+});
+
 /// How the double should behave.
 #[derive(Clone)]
 pub struct SshServerOptions {
     /// Host key to present. Defaults to [`HOST_ED25519_PEM`].
     pub host_key_pem: &'static str,
+    /// Further host keys, of other types, the double also holds. The client's
+    /// host-key algorithm preference decides which one it presents.
+    pub additional_host_key_pems: Vec<&'static str>,
     /// The only username accepted.
     pub username: String,
     /// Accepted password, if password auth is allowed.
@@ -100,16 +160,24 @@ pub struct SshServerOptions {
     pub authorized_key_pem: Option<&'static str>,
     /// When true, every `direct-tcpip` request is refused.
     pub refuse_forwarding: bool,
+    /// Key exchange algorithms the double offers, most preferred first. `None`
+    /// offers russh's default list. The server-side extension markers
+    /// (`ext-info-s`, strict kex) are always added, so a list only needs to
+    /// name real key exchanges, e.g. `["curve25519-sha256"]` for a server
+    /// without the post-quantum hybrid.
+    pub kex_algorithms: Option<Vec<&'static str>>,
 }
 
 impl Default for SshServerOptions {
     fn default() -> Self {
         Self {
             host_key_pem: HOST_ED25519_PEM,
+            additional_host_key_pems: Vec::new(),
             username: "operator".to_string(),
             password: Some("s3cret".to_string()),
             authorized_key_pem: Some(CLIENT_ED25519_PEM),
             refuse_forwarding: false,
+            kex_algorithms: None,
         }
     }
 }
@@ -119,6 +187,7 @@ pub struct SshServerDouble {
     addr: SocketAddr,
     forwarded: Arc<Mutex<Vec<(String, u16)>>>,
     accepted_auth: Arc<Mutex<Vec<String>>>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl SshServerDouble {
@@ -144,8 +213,10 @@ impl SshServerDouble {
         options: SshServerOptions,
         destinations: Option<std::collections::HashMap<(String, u16), SocketAddr>>,
     ) -> Self {
-        let host_key = russh::keys::decode_secret_key(options.host_key_pem, None)
-            .expect("test host key parses");
+        let host_keys = std::iter::once(options.host_key_pem)
+            .chain(options.additional_host_key_pems.iter().copied())
+            .map(|pem| russh::keys::decode_secret_key(pem, None).expect("test host key parses"))
+            .collect::<Vec<_>>();
         let authorized_fingerprint = options.authorized_key_pem.map(|pem| {
             russh::keys::decode_secret_key(pem, None)
                 .expect("test client key parses")
@@ -154,8 +225,27 @@ impl SshServerDouble {
                 .to_string()
         });
 
+        let preferred = match options.kex_algorithms.as_deref() {
+            None => russh::Preferred::DEFAULT,
+            Some(names) => {
+                let mut kex = names
+                    .iter()
+                    .map(|name| {
+                        russh::kex::Name::try_from(*name)
+                            .unwrap_or_else(|()| panic!("unknown key exchange {name}"))
+                    })
+                    .collect::<Vec<_>>();
+                kex.push(russh::kex::EXTENSION_SUPPORT_AS_SERVER);
+                kex.push(russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER);
+                russh::Preferred {
+                    kex: std::borrow::Cow::Owned(kex),
+                    ..russh::Preferred::DEFAULT
+                }
+            }
+        };
         let config = Arc::new(server::Config {
-            keys: vec![host_key],
+            keys: host_keys,
+            preferred,
             // Tests must not pay russh's constant-time rejection delay.
             auth_rejection_time: std::time::Duration::from_millis(1),
             auth_rejection_time_initial: Some(std::time::Duration::from_millis(1)),
@@ -169,13 +259,16 @@ impl SshServerDouble {
         let addr = listener.local_addr().expect("ssh double addr");
         let forwarded = Arc::new(Mutex::new(Vec::new()));
         let accepted_auth = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
 
         let options = Arc::new(options);
         let destinations = Arc::new(destinations);
         let forwarded_for_task = Arc::clone(&forwarded);
         let accepted_for_task = Arc::clone(&accepted_auth);
+        let connections_for_task = Arc::clone(&connections);
         tokio::spawn(async move {
             while let Ok((stream, _peer)) = listener.accept().await {
+                connections_for_task.fetch_add(1, Ordering::SeqCst);
                 let handler = DoubleHandler {
                     destinations: destinations.clone(),
                     options: Arc::clone(&options),
@@ -196,6 +289,7 @@ impl SshServerDouble {
             addr,
             forwarded,
             accepted_auth,
+            connections,
         }
     }
 
@@ -216,6 +310,11 @@ impl SshServerDouble {
     /// is the proof that traffic went *through* the tunnel.
     pub fn forwarded_targets(&self) -> Vec<(String, u16)> {
         self.forwarded.lock().expect("forwarded").clone()
+    }
+
+    /// How many TCP connections the double has accepted.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// Which authentication methods were accepted, in order.

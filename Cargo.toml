@@ -23,14 +23,25 @@ http3 = ["dep:bytes", "dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:ru
 # sqlx and jsonwebtoken all use it), so no second backend enters the tree.
 # Default features are off deliberately: that drops `flate2` (SSH-level
 # compression, useless for proxied HTTPS) and `rsa` (which pulls an RSA
-# release candidate). Ed25519 is the only accepted private-key and host-key
-# type, so the NIST curve stack, the classic DH groups and AES-CBC stay out
-# too, and so does the ML-KEM hybrid key exchange for now: key exchange is
-# `curve25519-sha256` only. `aes-gcm` costs no crates.
+# release candidate). Ed25519 and ML-DSA-44 + Ed25519 are the only accepted
+# private-key and host-key types, so the NIST curve stack, the classic DH
+# groups and AES-CBC stay out too. `aes-gcm` costs no crates.
 #
-# Pinned to a fork until the algorithm feature gates land upstream
-# (https://github.com/Eugeny/russh/pull/777); go back to crates.io then.
-russh = { git = "https://github.com/NZBMan/russh.git", tag = "v0.65.3-algorithm-gates.1", default-features = false, features = ["aws-lc-rs", "aes-gcm"] }
+# `ml-kem` turns on the `mlkem768x25519-sha256` post-quantum hybrid key
+# exchange, computed by AWS-LC. russh's default preference list then offers it
+# first and `curve25519-sha256` second, so a server that has the hybrid uses it
+# and one that does not still connects over plain curve25519. Apart from
+# curve25519's pre-RFC 8731 alias (`curve25519-sha256@libssh.org`), nothing
+# else is offered for key exchange.
+#
+# `mldsa44-ed25519` adds OpenSSH's `ssh-mldsa44-ed25519` composite signature
+# (ML-DSA-44 and Ed25519, both of which must verify) for host keys and client
+# keys, also computed by AWS-LC.
+#
+# Pinned to a fork that runs all of russh's cryptography on AWS-LC and carries
+# the algorithm feature gates (https://github.com/Eugeny/russh/pull/777) and
+# the ML-DSA key type, none of which are in an upstream release.
+russh = { git = "https://github.com/scryer-media/russh.git", tag = "v0.66.0-scryer.1", default-features = false, features = ["aws-lc-rs", "aes-gcm", "ml-kem", "mldsa44-ed25519"] }
 # The WireGuard half. `gotatun` owns the protocol — handshakes, encryption,
 # rekeying, keepalives, peers, timers — and the Tokio UDP transport; `smoltcp`
 # owns IP/TCP/UDP/DNS above it. Neither ever touches an OS interface: the two

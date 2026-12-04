@@ -19,9 +19,25 @@
 //!
 //! ## Key types
 //!
-//! russh is compiled without its `rsa` feature, so **Ed25519 is the only
-//! private key type accepted** and RSA host keys are never negotiated. See
+//! russh is compiled without its `rsa` feature, so **Ed25519 and
+//! `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519) are the only private key
+//! types accepted** and RSA host keys are never negotiated. See
 //! [`ED25519_ONLY_PRIVATE_KEY_MESSAGE`].
+//!
+//! ## Host-key algorithm order and the pin
+//!
+//! The client offers `ssh-mldsa44-ed25519` first and `ssh-ed25519` second,
+//! so a first connection to a server that has both takes the ML-DSA key.
+//!
+//! The pin is only a fingerprint and does not say which type of key it came
+//! from, so a server pinned by its Ed25519 key that later adds an ML-DSA key
+//! presents the ML-DSA one first. When the presented key does not match the
+//! pin, the connect repeats the key exchange once, offering only the
+//! host-key types not yet tried, and succeeds only if the server then
+//! presents the pinned key. If no type yields the pinned key, the connect
+//! fails with the first mismatch. The type that matched is remembered for
+//! the life of the provider, so its reconnects offer it first, need one key
+//! exchange, and treat a mismatch under that type as final.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -66,6 +82,9 @@ struct HostKeyState {
     /// twice (every reconnect on the provider commits the key again).
     newly_pinned: bool,
     reported: bool,
+    /// The host-key algorithm `fingerprint` was presented under, offered
+    /// first on reconnects.
+    algorithm: Option<Algorithm>,
 }
 
 /// An SSH tunnel to one configured server.
@@ -75,6 +94,10 @@ pub struct SshTunnelProvider {
     transport: Arc<dyn crate::endpoint::EndpointTransport>,
     source: Mutex<Option<std::net::SocketAddr>>,
     host_key: Arc<Mutex<HostKeyState>>,
+    /// The key exchange algorithm the latest handshake or rekey settled on.
+    negotiated_kex: Arc<Mutex<Option<String>>>,
+    /// The host-key algorithm the latest handshake or rekey settled on.
+    negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
     session: tokio::sync::Mutex<Option<Arc<client::Handle<SshClientHandler>>>>,
     closed: std::sync::atomic::AtomicBool,
 }
@@ -90,6 +113,8 @@ impl SshTunnelProvider {
             transport: Arc::new(crate::endpoint::SystemEndpointTransport),
             source: Mutex::new(None),
             host_key: Arc::new(Mutex::new(HostKeyState::default())),
+            negotiated_kex: Arc::new(Mutex::new(None)),
+            negotiated_host_key: Arc::new(Mutex::new(None)),
             session: tokio::sync::Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -129,68 +154,23 @@ impl SshTunnelProvider {
     async fn connect(&self) -> Result<client::Handle<SshClientHandler>, TunnelError> {
         if self.spec.private_key_pem.trim().is_empty() {
             return Err(TunnelError::Configuration(
-                "SSH tunnels require an Ed25519 private key; password authentication is no longer supported".to_string(),
+                "SSH tunnels require an Ed25519 or ssh-mldsa44-ed25519 private key; password authentication is no longer supported".to_string(),
             ));
         }
-        let private_key = decode_ed25519_private_key(
+        let private_key = decode_private_key(
             &self.spec.private_key_pem,
             self.spec.private_key_passphrase.as_deref(),
         )?;
 
-        let config = Arc::new(client::Config {
-            // russh's default preference list advertises RSA host-key
-            // algorithms, which this build cannot verify (no `rsa` feature),
-            // and ECDSA is compiled out the same way. Advertising only what we
-            // can check turns "signature verification failed" into an honest
-            // "no matching host key algorithm".
-            preferred: russh::Preferred {
-                key: Cow::Owned(vec![Algorithm::Ed25519]),
-                ..russh::Preferred::DEFAULT
-            },
-            keepalive_interval: Some(KEEPALIVE_INTERVAL),
-            keepalive_max: KEEPALIVE_MAX,
-            nodelay: true,
-            ..client::Config::default()
-        });
-
         // The key this handshake's server presented. It is only a candidate
         // until the server has authenticated us and the observer agreed.
         let presented = Arc::new(Mutex::new(None));
-        let handler = SshClientHandler {
-            host: self.spec.host.clone(),
-            port: self.spec.port,
-            pinned: self.spec.pinned_host_key.clone(),
-            state: Arc::clone(&self.host_key),
-            presented: Arc::clone(&presented),
-        };
 
         // One deadline covers the dial, the key exchange and authentication,
         // so a server that stalls at any of them releases the session lock
         // when the request timeout runs out.
         let handle = tokio::time::timeout(self.spec.request_timeout, async {
-            let connected = async {
-                let endpoint = self
-                    .transport
-                    .connect(&self.spec.host, self.spec.port)
-                    .await?;
-                let handle = client::connect_stream(config, endpoint.stream, handler).await?;
-                *self.source.lock().expect("SSH source") = endpoint.source;
-                Ok::<_, TunnelError>(handle)
-            }
-            .await;
-            let mut handle = match connected {
-                Ok(handle) => handle,
-                // A host-key mismatch is raised by our own handler and must
-                // keep its identity all the way to the operator.
-                Err(error @ TunnelError::HostKeyMismatch { .. }) => return Err(error),
-                Err(error) => {
-                    return Err(TunnelError::Connect {
-                        host: self.spec.host.clone(),
-                        port: self.spec.port,
-                        detail: error.to_string(),
-                    });
-                }
-            };
+            let mut handle = self.establish(&presented).await?;
 
             // `hash_alg` is only meaningful for RSA keys, which this build
             // does not accept.
@@ -222,7 +202,7 @@ impl SshTunnelProvider {
                 .to_string(),
         })??;
 
-        let fingerprint = presented
+        let (fingerprint, algorithm) = presented
             .lock()
             .expect("presented host key")
             .take()
@@ -259,6 +239,7 @@ impl SshTunnelProvider {
                 None => state.newly_pinned = true,
             }
             state.fingerprint = Some(fingerprint);
+            state.algorithm = Some(algorithm);
             let pin = (state.newly_pinned && !state.reported)
                 .then(|| state.fingerprint.clone())
                 .flatten();
@@ -277,6 +258,100 @@ impl SshTunnelProvider {
         }
 
         Ok(handle)
+    }
+
+    /// Dial and complete the key exchange, offering the host-key types in
+    /// [`host_key_order`]. When the pin's type is not known, a presented key
+    /// that does not match it repeats the exchange with the types not yet
+    /// tried; see the module documentation.
+    async fn establish(
+        &self,
+        presented: &Arc<Mutex<Option<(String, Algorithm)>>>,
+    ) -> Result<client::Handle<SshClientHandler>, TunnelError> {
+        let learned = self
+            .host_key
+            .lock()
+            .expect("host key state")
+            .algorithm
+            .clone();
+        let mut offered = host_key_order(learned.as_ref());
+        let mut first_mismatch = None;
+        loop {
+            let presented_algorithm = Arc::new(Mutex::new(None));
+            let attempt = self
+                .establish_offering(offered.clone(), presented, &presented_algorithm)
+                .await;
+            let error = match attempt {
+                Ok(handle) => return Ok(handle),
+                Err(error @ TunnelError::HostKeyMismatch { .. }) => error,
+                // Only a mismatch is worth another key exchange; anything
+                // after one leaves the mismatch as the reason.
+                Err(error) => return Err(first_mismatch.unwrap_or(error)),
+            };
+            let mismatched = presented_algorithm
+                .lock()
+                .expect("presented algorithm")
+                .take();
+            offered.retain(|algorithm| Some(algorithm) != mismatched.as_ref());
+            let first = first_mismatch.get_or_insert(error);
+            // A pin this provider learned comes with its type, which was
+            // offered first, so its mismatch is final.
+            if learned.is_some() || offered.is_empty() || mismatched.is_none() {
+                return Err(first.clone());
+            }
+            tracing::debug!(
+                host = self.spec.host.as_str(),
+                port = self.spec.port,
+                presented = mismatched.as_ref().map(Algorithm::as_str),
+                "SSH host key does not match the pin; retrying with the other host-key types"
+            );
+        }
+    }
+
+    async fn establish_offering(
+        &self,
+        offered: Vec<Algorithm>,
+        presented: &Arc<Mutex<Option<(String, Algorithm)>>>,
+        presented_algorithm: &Arc<Mutex<Option<Algorithm>>>,
+    ) -> Result<client::Handle<SshClientHandler>, TunnelError> {
+        let config = Arc::new(client::Config {
+            preferred: client_preferred_with(offered),
+            keepalive_interval: Some(KEEPALIVE_INTERVAL),
+            keepalive_max: KEEPALIVE_MAX,
+            nodelay: true,
+            ..client::Config::default()
+        });
+        let handler = SshClientHandler {
+            host: self.spec.host.clone(),
+            port: self.spec.port,
+            pinned: self.spec.pinned_host_key.clone(),
+            state: Arc::clone(&self.host_key),
+            presented: Arc::clone(presented),
+            presented_algorithm: Arc::clone(presented_algorithm),
+            negotiated_kex: Arc::clone(&self.negotiated_kex),
+            negotiated_host_key: Arc::clone(&self.negotiated_host_key),
+        };
+        let connected = async {
+            let endpoint = self
+                .transport
+                .connect(&self.spec.host, self.spec.port)
+                .await?;
+            let handle = client::connect_stream(config, endpoint.stream, handler).await?;
+            *self.source.lock().expect("SSH source") = endpoint.source;
+            Ok::<_, TunnelError>(handle)
+        }
+        .await;
+        match connected {
+            Ok(handle) => Ok(handle),
+            // A host-key mismatch is raised by our own handler and must
+            // keep its identity all the way to the operator.
+            Err(error @ TunnelError::HostKeyMismatch { .. }) => Err(error),
+            Err(error) => Err(TunnelError::Connect {
+                host: self.spec.host.clone(),
+                port: self.spec.port,
+                detail: error.to_string(),
+            }),
+        }
     }
 
     fn authorize_host_key(&self) -> Result<(), TunnelError> {
@@ -439,9 +514,17 @@ struct SshClientHandler {
     /// Read only: the handler compares against what earlier handshakes
     /// committed, and never commits itself.
     state: Arc<Mutex<HostKeyState>>,
-    /// Where this handshake leaves the key it accepted, for `connect` to
-    /// commit once authentication succeeded.
-    presented: Arc<Mutex<Option<String>>>,
+    /// Where this handshake leaves the key it accepted, and the host-key
+    /// algorithm it came under, for `connect` to commit once authentication
+    /// succeeded.
+    presented: Arc<Mutex<Option<(String, Algorithm)>>>,
+    /// The algorithm of the key the server presented, accepted or not, so a
+    /// mismatch can be retried with the other host-key types.
+    presented_algorithm: Arc<Mutex<Option<Algorithm>>>,
+    /// Where each completed key exchange records the algorithm it used.
+    negotiated_kex: Arc<Mutex<Option<String>>>,
+    /// Where each completed key exchange records the host-key algorithm.
+    negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
 }
 
 impl client::Handler for SshClientHandler {
@@ -452,6 +535,11 @@ impl client::Handler for SshClientHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let actual = host_key_fingerprint(server_public_key);
+        let algorithm = server_public_key.public_key().algorithm();
+        *self
+            .presented_algorithm
+            .lock()
+            .expect("presented algorithm") = Some(algorithm.clone());
         // The configured pin wins. Failing that, the fingerprint this provider
         // already learned on an earlier authenticated handshake *is* the pin:
         // a reconnect on the same provider must not accept a different key
@@ -475,18 +563,85 @@ impl client::Handler for SshClientHandler {
                 actual,
             });
         }
-        *self.presented.lock().expect("presented host key") = Some(actual);
+        *self.presented.lock().expect("presented host key") = Some((actual, algorithm));
         Ok(true)
     }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let kex = names.kex.as_ref();
+        tracing::debug!(
+            host = self.host.as_str(),
+            port = self.port,
+            kex,
+            host_key = names.key.as_str(),
+            cipher = names.cipher.as_ref(),
+            "SSH key exchange completed"
+        );
+        *self.negotiated_kex.lock().expect("negotiated kex") = Some(kex.to_string());
+        *self
+            .negotiated_host_key
+            .lock()
+            .expect("negotiated host key") = Some(names.key.clone());
+        Ok(())
+    }
+}
+
+/// The algorithms the client offers.
+///
+/// Key exchange is russh's default list, which with the `ml-kem` feature is
+/// `mlkem768x25519-sha256` first and `curve25519-sha256` after it, followed by
+/// the `ext-info-c` and strict-kex markers. A server with the post-quantum
+/// hybrid therefore uses it, and one without it falls back to curve25519.
+///
+/// Host keys are narrowed to `ssh-mldsa44-ed25519` first and `ssh-ed25519`
+/// second: russh's default list advertises RSA host-key algorithms, which
+/// this build cannot verify (no `rsa` feature), and ECDSA is compiled out the
+/// same way. Advertising only what we can check turns "signature verification
+/// failed" into an honest "no matching host key algorithm".
+#[cfg(test)]
+fn client_preferred() -> russh::Preferred {
+    client_preferred_with(host_key_order(None))
+}
+
+fn client_preferred_with(host_keys: Vec<Algorithm>) -> russh::Preferred {
+    russh::Preferred {
+        key: Cow::Owned(host_keys),
+        ..russh::Preferred::DEFAULT
+    }
+}
+
+/// The host-key types to offer, most preferred first: the type a key was
+/// already accepted under on this provider, then ML-DSA-44 + Ed25519, then
+/// Ed25519.
+fn host_key_order(learned: Option<&Algorithm>) -> Vec<Algorithm> {
+    let mut order = vec![Algorithm::MlDsa44Ed25519, Algorithm::Ed25519];
+    if let Some(learned) = learned
+        && let Some(position) = order.iter().position(|algorithm| algorithm == learned)
+    {
+        let learned = order.remove(position);
+        order.insert(0, learned);
+    }
+    order
+}
+
+/// Whether a private key of this type is accepted, as a client key.
+fn is_supported_private_key(algorithm: &Algorithm) -> bool {
+    matches!(algorithm, Algorithm::Ed25519 | Algorithm::MlDsa44Ed25519)
 }
 
 /// Validate an operator-pasted private key without connecting anywhere.
 ///
 /// Same parser the connect path and the health probe use, so a key refused at
 /// save time is refused for exactly the reason it would have failed later:
-/// not Ed25519, unreadable, or passphrase-protected without its passphrase.
+/// neither Ed25519 nor `ssh-mldsa44-ed25519`, unreadable, or
+/// passphrase-protected without its passphrase.
 pub fn validate_private_key(pem: &str, passphrase: Option<&str>) -> Result<(), TunnelError> {
-    decode_ed25519_private_key(pem, passphrase).map(|_| ())
+    decode_private_key(pem, passphrase).map(|_| ())
 }
 
 /// `SHA256:<unpadded base64>` — byte-identical to `ssh-keygen -lf`, so an
@@ -495,12 +650,13 @@ pub(crate) fn host_key_fingerprint(key: &PublicKeyOrCertificate) -> String {
     key.public_key().fingerprint(HashAlg::Sha256).to_string()
 }
 
-/// Parse an operator-pasted private key, accepting Ed25519 and nothing else.
+/// Parse an operator-pasted private key, accepting Ed25519 and
+/// `ssh-mldsa44-ed25519` and nothing else.
 ///
 /// The rejection is explicit rather than a decode error so the operator is told
 /// what to do about it, in the same words on the connect path and in the health
 /// probe.
-pub(crate) fn decode_ed25519_private_key(
+pub(crate) fn decode_private_key(
     pem: &str,
     passphrase: Option<&str>,
 ) -> Result<PrivateKey, TunnelError> {
@@ -515,7 +671,7 @@ pub(crate) fn decode_ed25519_private_key(
             other => format!("the private key could not be read: {other}"),
         })
     })?;
-    if !matches!(key.algorithm(), Algorithm::Ed25519) {
+    if !is_supported_private_key(&key.algorithm()) {
         return Err(TunnelError::Configuration(format!(
             "{ED25519_ONLY_PRIVATE_KEY_MESSAGE} (this key is {})",
             key.algorithm().as_str()
@@ -530,18 +686,21 @@ mod tests {
     use crate::provider::NoopTunnelObserver;
     use crate::test_support::{
         CLIENT_ED25519_PEM, CLIENT_ED25519_PEM_PASSPHRASE, CLIENT_ED25519_PEM_WITH_PASSPHRASE,
-        ECDSA_P256_PEM, SshServerDouble, SshServerOptions, TunnelledOrigin,
+        CLIENT_MLDSA_PEM, CLIENT_MLDSA_PEM_PASSPHRASE, CLIENT_MLDSA_PEM_WITH_PASSPHRASE,
+        ECDSA_P256_PEM, HOST_ED25519_PEM, HOST_KEY_FINGERPRINT, HOST_MLDSA_PEM,
+        OTHER_HOST_MLDSA_PEM, SshServerDouble, SshServerOptions, TunnelledOrigin,
+        fingerprint_of_pem,
     };
 
     #[test]
     fn an_ed25519_key_parses() {
-        let key = decode_ed25519_private_key(CLIENT_ED25519_PEM, None).expect("ed25519 key");
+        let key = decode_private_key(CLIENT_ED25519_PEM, None).expect("ed25519 key");
         assert_eq!(key.algorithm(), Algorithm::Ed25519);
     }
 
     #[test]
     fn a_passphrase_protected_ed25519_key_parses_with_its_passphrase() {
-        let key = decode_ed25519_private_key(
+        let key = decode_private_key(
             CLIENT_ED25519_PEM_WITH_PASSPHRASE,
             Some(CLIENT_ED25519_PEM_PASSPHRASE),
         )
@@ -551,7 +710,32 @@ mod tests {
 
     #[test]
     fn a_passphrase_protected_key_without_its_passphrase_says_so() {
-        let error = decode_ed25519_private_key(CLIENT_ED25519_PEM_WITH_PASSPHRASE, None)
+        let error = decode_private_key(CLIENT_ED25519_PEM_WITH_PASSPHRASE, None)
+            .expect_err("passphrase required");
+        assert_eq!(
+            error,
+            TunnelError::Configuration(
+                "the private key is passphrase-protected; supply the passphrase".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn an_mldsa_key_parses() {
+        let key = decode_private_key(&CLIENT_MLDSA_PEM, None).expect("ML-DSA key");
+        assert_eq!(key.algorithm(), Algorithm::MlDsa44Ed25519);
+        validate_private_key(&CLIENT_MLDSA_PEM, None).expect("ML-DSA key validates");
+    }
+
+    #[test]
+    fn a_passphrase_protected_mldsa_key_parses_with_its_passphrase() {
+        let key = decode_private_key(
+            &CLIENT_MLDSA_PEM_WITH_PASSPHRASE,
+            Some(CLIENT_MLDSA_PEM_PASSPHRASE),
+        )
+        .expect("ML-DSA key");
+        assert_eq!(key.algorithm(), Algorithm::MlDsa44Ed25519);
+        let error = decode_private_key(&CLIENT_MLDSA_PEM_WITH_PASSPHRASE, None)
             .expect_err("passphrase required");
         assert_eq!(
             error,
@@ -563,7 +747,7 @@ mod tests {
 
     #[test]
     fn a_non_ed25519_key_is_rejected_with_the_operator_facing_message() {
-        let error = decode_ed25519_private_key(ECDSA_P256_PEM, None).expect_err("not ed25519");
+        let error = decode_private_key(ECDSA_P256_PEM, None).expect_err("not ed25519");
         let TunnelError::Configuration(message) = error else {
             panic!("expected a configuration error");
         };
@@ -660,6 +844,248 @@ mod tests {
         );
         assert!(provider.source_address().unwrap().ip().is_loopback());
         provider.shutdown().await;
+    }
+
+    #[test]
+    fn the_client_offers_the_post_quantum_hybrid_first_and_curve25519_after_it() {
+        let preferred = client_preferred();
+        let offered = preferred
+            .kex
+            .iter()
+            .map(|name| name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            offered,
+            [
+                "mlkem768x25519-sha256",
+                "curve25519-sha256",
+                "curve25519-sha256@libssh.org",
+                "ext-info-c",
+                "ext-info-s",
+                "kex-strict-c-v00@openssh.com",
+                "kex-strict-s-v00@openssh.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_client_offers_mldsa_host_keys_first_and_ed25519_after_them() {
+        assert_eq!(
+            client_preferred().key.as_ref(),
+            [Algorithm::MlDsa44Ed25519, Algorithm::Ed25519]
+        );
+        assert_eq!(
+            host_key_order(Some(&Algorithm::Ed25519)),
+            [Algorithm::Ed25519, Algorithm::MlDsa44Ed25519]
+        );
+        assert_eq!(
+            host_key_order(Some(&Algorithm::MlDsa44Ed25519)),
+            [Algorithm::MlDsa44Ed25519, Algorithm::Ed25519]
+        );
+    }
+
+    /// A server with an Ed25519 and an ML-DSA host key.
+    async fn dual_key_server(primary: &'static str, mldsa: &'static str) -> SshServerDouble {
+        SshServerDouble::start(SshServerOptions {
+            host_key_pem: primary,
+            additional_host_key_pems: vec![mldsa],
+            ..SshServerOptions::default()
+        })
+        .await
+    }
+
+    fn negotiated_host_key(provider: &SshTunnelProvider) -> Algorithm {
+        provider
+            .negotiated_host_key
+            .lock()
+            .expect("negotiated host key")
+            .clone()
+            .expect("a key exchange completed")
+    }
+
+    #[tokio::test]
+    async fn a_first_connection_takes_the_mldsa_host_key_and_pins_it() {
+        let server = dual_key_server(HOST_ED25519_PEM, HOST_MLDSA_PEM.as_str()).await;
+        let observer = Arc::new(RecordingObserver::default());
+        let provider = SshTunnelProvider::new(
+            crate::test_support::spec_for("proxy-mldsa-host", &server.host(), server.port()),
+            Arc::clone(&observer) as Arc<dyn TunnelObserver>,
+        );
+        provider.prepare().await.expect("session");
+
+        let mldsa_fingerprint = fingerprint_of_pem(&HOST_MLDSA_PEM);
+        assert_eq!(negotiated_host_key(&provider), Algorithm::MlDsa44Ed25519);
+        assert_eq!(
+            observer.pins.lock().expect("pins").as_slice(),
+            [("proxy-mldsa-host".to_string(), mldsa_fingerprint.clone())]
+        );
+        assert_eq!(server.connections(), 1);
+        provider.shutdown().await;
+
+        // The ML-DSA pin is honoured by a fresh provider in one key exchange.
+        let mut spec =
+            crate::test_support::spec_for("proxy-mldsa-host", &server.host(), server.port());
+        spec.pinned_host_key = Some(mldsa_fingerprint.clone());
+        let handshake = SshTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver))
+            .await
+            .expect("pinned ML-DSA host key connects");
+        assert_eq!(handshake.fingerprint, mldsa_fingerprint);
+        assert!(!handshake.newly_pinned);
+        assert_eq!(server.connections(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_only_server_still_connects() {
+        let server = SshServerDouble::start(SshServerOptions::default()).await;
+        let provider = SshTunnelProvider::new(
+            crate::test_support::spec_for("proxy-ed25519-host", &server.host(), server.port()),
+            Arc::new(NoopTunnelObserver),
+        );
+        provider.prepare().await.expect("session");
+        assert_eq!(negotiated_host_key(&provider), Algorithm::Ed25519);
+        assert_eq!(server.connections(), 1);
+        provider.shutdown().await;
+    }
+
+    /// A server pinned by its Ed25519 key that has since added an ML-DSA host
+    /// key still connects, without a mismatch and without a new pin. The
+    /// first connect costs one extra key exchange; reconnects on the same
+    /// provider offer Ed25519 first and need one.
+    #[tokio::test]
+    async fn an_ed25519_pinned_server_that_adds_an_mldsa_host_key_still_connects() {
+        let server = dual_key_server(HOST_ED25519_PEM, HOST_MLDSA_PEM.as_str()).await;
+        let observer = Arc::new(RecordingObserver::default());
+        let mut spec =
+            crate::test_support::spec_for("proxy-ed25519-pin", &server.host(), server.port());
+        spec.pinned_host_key = Some(HOST_KEY_FINGERPRINT.to_string());
+        let provider =
+            SshTunnelProvider::new(spec, Arc::clone(&observer) as Arc<dyn TunnelObserver>);
+
+        provider
+            .prepare()
+            .await
+            .expect("the pinned Ed25519 key connects");
+        assert_eq!(negotiated_host_key(&provider), Algorithm::Ed25519);
+        assert_eq!(server.connections(), 2);
+        assert!(observer.pins.lock().expect("pins").is_empty());
+        assert!(observer.failures.lock().expect("failures").is_empty());
+
+        provider.retire().await;
+        provider.prepare().await.expect("reconnect");
+        assert_eq!(negotiated_host_key(&provider), Algorithm::Ed25519);
+        assert_eq!(server.connections(), 3);
+        assert!(observer.pins.lock().expect("pins").is_empty());
+        provider.shutdown().await;
+
+        // The health probe reports the pinned Ed25519 key, not a new one.
+        let mut spec =
+            crate::test_support::spec_for("proxy-ed25519-pin", &server.host(), server.port());
+        spec.pinned_host_key = Some(HOST_KEY_FINGERPRINT.to_string());
+        let handshake = SshTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver))
+            .await
+            .expect("handshake");
+        assert_eq!(handshake.fingerprint, HOST_KEY_FINGERPRINT);
+        assert!(!handshake.newly_pinned);
+    }
+
+    /// A changed ML-DSA host key is refused, even though the server also has
+    /// an Ed25519 key to offer instead, and the error names the ML-DSA key.
+    #[tokio::test]
+    async fn a_changed_mldsa_host_key_is_a_hard_failure() {
+        let server = dual_key_server(HOST_ED25519_PEM, OTHER_HOST_MLDSA_PEM.as_str()).await;
+        let pinned = fingerprint_of_pem(&HOST_MLDSA_PEM);
+        let mut spec =
+            crate::test_support::spec_for("proxy-mldsa-mitm", &server.host(), server.port());
+        spec.pinned_host_key = Some(pinned.clone());
+        let observer = Arc::new(RecordingObserver::default());
+
+        let error =
+            SshTunnelProvider::handshake(spec, Arc::clone(&observer) as Arc<dyn TunnelObserver>)
+                .await
+                .expect_err("a changed ML-DSA host key must not connect");
+        let TunnelError::HostKeyMismatch {
+            expected, actual, ..
+        } = &error
+        else {
+            panic!("expected a host key mismatch, got {error}");
+        };
+        assert_eq!(expected, &pinned);
+        assert_eq!(actual, &fingerprint_of_pem(&OTHER_HOST_MLDSA_PEM));
+        assert!(server.accepted_auth().is_empty());
+        assert!(observer.pins.lock().expect("pins").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_mldsa_client_key_authenticates() {
+        for (pem, passphrase) in [
+            (CLIENT_MLDSA_PEM.as_str(), None),
+            (
+                CLIENT_MLDSA_PEM_WITH_PASSPHRASE.as_str(),
+                Some(CLIENT_MLDSA_PEM_PASSPHRASE),
+            ),
+        ] {
+            let server = SshServerDouble::start(SshServerOptions {
+                password: None,
+                authorized_key_pem: Some(CLIENT_MLDSA_PEM.as_str()),
+                ..SshServerOptions::default()
+            })
+            .await;
+            let mut spec =
+                crate::test_support::spec_for("proxy-mldsa-key", &server.host(), server.port());
+            spec.private_key_pem = pem.to_string();
+            spec.private_key_passphrase = passphrase.map(str::to_string);
+
+            SshTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver))
+                .await
+                .expect("ML-DSA key auth");
+            assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        }
+    }
+
+    /// Establish the provider's session and report the key exchange it used.
+    async fn negotiated_kex_against(server: &SshServerDouble, proxy_config_id: &str) -> String {
+        let provider = SshTunnelProvider::new(
+            crate::test_support::spec_for(proxy_config_id, &server.host(), server.port()),
+            Arc::new(RecordingObserver::default()),
+        );
+        provider.session().await.expect("session");
+        // Authentication only succeeds after the key exchange has finished,
+        // so the record is already in place here.
+        let kex = provider
+            .negotiated_kex
+            .lock()
+            .expect("negotiated kex")
+            .clone()
+            .expect("a key exchange completed");
+        provider.shutdown().await;
+        kex
+    }
+
+    #[tokio::test]
+    async fn a_server_offering_the_post_quantum_hybrid_negotiates_it() {
+        let server = SshServerDouble::start(SshServerOptions {
+            kex_algorithms: Some(vec!["mlkem768x25519-sha256", "curve25519-sha256"]),
+            ..SshServerOptions::default()
+        })
+        .await;
+        assert_eq!(
+            negotiated_kex_against(&server, "proxy-pq").await,
+            "mlkem768x25519-sha256"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_curve25519_only_server_still_connects() {
+        let server = SshServerDouble::start(SshServerOptions {
+            kex_algorithms: Some(vec!["curve25519-sha256"]),
+            ..SshServerOptions::default()
+        })
+        .await;
+        assert_eq!(
+            negotiated_kex_against(&server, "proxy-classic").await,
+            "curve25519-sha256"
+        );
+        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
     }
 
     #[tokio::test]
@@ -851,7 +1277,7 @@ mod tests {
         assert_eq!(
             error,
             TunnelError::Configuration(
-                "SSH tunnels require an Ed25519 private key; password authentication is no longer supported".to_string()
+                "SSH tunnels require an Ed25519 or ssh-mldsa44-ed25519 private key; password authentication is no longer supported".to_string()
             )
         );
     }
@@ -879,6 +1305,9 @@ mod tests {
             pinned: None,
             state: Arc::clone(&state),
             presented: Arc::clone(&presented),
+            presented_algorithm: Arc::new(Mutex::new(None)),
+            negotiated_kex: Arc::new(Mutex::new(None)),
+            negotiated_host_key: Arc::new(Mutex::new(None)),
         };
         let first = public_key_of(crate::test_support::HOST_ED25519_PEM);
         assert!(
@@ -888,7 +1317,11 @@ mod tests {
                 .expect("first use is trusted")
         );
         assert_eq!(
-            presented.lock().expect("presented").as_deref(),
+            presented
+                .lock()
+                .expect("presented")
+                .as_ref()
+                .map(|(fingerprint, _)| fingerprint.as_str()),
             Some(crate::test_support::HOST_KEY_FINGERPRINT)
         );
         // The handshake alone commits nothing: that waits for authentication.
@@ -897,7 +1330,9 @@ mod tests {
         // What `connect` commits once the server authenticated us.
         {
             let mut state = state.lock().expect("state");
-            state.fingerprint = presented.lock().expect("presented").take();
+            let (fingerprint, algorithm) = presented.lock().expect("presented").take().unzip();
+            state.fingerprint = fingerprint;
+            state.algorithm = algorithm;
             state.newly_pinned = true;
         }
 
