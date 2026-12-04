@@ -847,6 +847,16 @@ impl TunnelSocket {
             Self::Datagram(_) => sent.clamp(1, BOUND_BATCH),
         }
     }
+
+    /// Whether the socket has closed for good. Only a socket carried by
+    /// another transport can say so; an OS socket's closing shows in the
+    /// kind of error its reads return.
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::System(_) | Self::Bound(_) => false,
+            Self::Datagram(socket) => socket.is_closed(),
+        }
+    }
 }
 
 /// Send `packets` through a datagram socket in order, one batch per run of

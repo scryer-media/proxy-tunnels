@@ -2038,3 +2038,326 @@ async fn a_tunnel_whose_engine_stopped_fails_its_sockets_and_is_replaced() {
     assert_eq!(echoed(&socket, b"again").await, b"again");
     provider.shutdown().await;
 }
+
+/// What a [`ScriptedSocket`] hands a read before any real datagram.
+#[derive(Clone, Copy, Debug)]
+enum Scripted {
+    /// A failed read of this kind.
+    Error(std::io::ErrorKind),
+    /// A datagram that is no WireGuard packet: a good read the engine drops.
+    Junk,
+}
+
+/// How one read of a [`ScriptedSocket`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadEnd {
+    Error(std::io::ErrorKind),
+    Junk,
+    /// A real datagram from the peer.
+    Packet,
+}
+
+/// A carrier's socket that reaches the peer over loopback UDP, and answers
+/// reads with what the test scripted first. It records how each read ended,
+/// and when on the tokio clock.
+struct ScriptedSocket {
+    udp: tokio::net::UdpSocket,
+    script: Mutex<std::collections::VecDeque<Scripted>>,
+    pushed: tokio::sync::Notify,
+    reads: Mutex<Vec<(tokio::time::Instant, ReadEnd)>>,
+    read: tokio::sync::Notify,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl ScriptedSocket {
+    fn push(&self, entries: &[Scripted]) {
+        self.script
+            .lock()
+            .expect("script")
+            .extend(entries.iter().copied());
+        self.pushed.notify_waiters();
+    }
+
+    fn reads(&self) -> Vec<(tokio::time::Instant, ReadEnd)> {
+        self.reads.lock().expect("reads").clone()
+    }
+
+    fn record(&self, end: ReadEnd) {
+        self.reads
+            .lock()
+            .expect("reads")
+            .push((tokio::time::Instant::now(), end));
+        self.read.notify_waiters();
+    }
+
+    /// Wait until `count` reads have ended in a scripted entry.
+    async fn until_scripted_reads(&self, count: usize) {
+        loop {
+            let read = self.read.notified();
+            tokio::pin!(read);
+            read.as_mut().enable();
+            let scripted = self
+                .reads()
+                .iter()
+                .filter(|(_, end)| *end != ReadEnd::Packet)
+                .count();
+            if scripted >= count {
+                return;
+            }
+            read.await;
+        }
+    }
+
+    /// The instants of the scripted reads, in order.
+    fn scripted_at(&self) -> Vec<(tokio::time::Instant, ReadEnd)> {
+        self.reads()
+            .into_iter()
+            .filter(|(_, end)| *end != ReadEnd::Packet)
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::endpoint::DatagramSocket for ScriptedSocket {
+    async fn send_to(&self, data: &[u8], target: SocketAddr) -> std::io::Result<()> {
+        self.udp.send_to(data, target).await.map(|_| ())
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        loop {
+            let pushed = self.pushed.notified();
+            tokio::pin!(pushed);
+            pushed.as_mut().enable();
+            let next = self.script.lock().expect("script").pop_front();
+            match next {
+                Some(Scripted::Error(kind)) => {
+                    self.record(ReadEnd::Error(kind));
+                    return Err(std::io::Error::new(kind, "scripted"));
+                }
+                Some(Scripted::Junk) => {
+                    self.record(ReadEnd::Junk);
+                    buffer[..4].copy_from_slice(b"junk");
+                    return Ok((4, SocketAddr::from((Ipv4Addr::LOCALHOST, 9))));
+                }
+                None => {}
+            }
+            tokio::select! {
+                read = self.udp.recv_from(buffer) => {
+                    self.record(ReadEnd::Packet);
+                    return read;
+                }
+                () = &mut pushed => {}
+            }
+        }
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.udp.local_addr().ok()
+    }
+
+    fn link_mtu(&self) -> Option<u16> {
+        None
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn closed(&self) {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A carrier that binds one [`ScriptedSocket`] for each bring-up.
+#[derive(Default)]
+struct ScriptedCarrier(Mutex<Option<Arc<ScriptedSocket>>>);
+
+impl ScriptedCarrier {
+    fn socket(&self) -> Arc<ScriptedSocket> {
+        self.0
+            .lock()
+            .expect("socket")
+            .clone()
+            .expect("a bound socket")
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::endpoint::DatagramTransport for ScriptedCarrier {
+    async fn resolve(&self, _host: &str) -> Result<Vec<IpAddr>, TunnelError> {
+        unreachable!("an endpoint address needs no resolver")
+    }
+
+    async fn bind(
+        &self,
+        _peer: SocketAddr,
+    ) -> Result<Arc<dyn crate::endpoint::DatagramSocket>, TunnelError> {
+        let udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|error| TunnelError::Engine(error.to_string()))?;
+        let socket = Arc::new(ScriptedSocket {
+            udp,
+            script: Mutex::default(),
+            pushed: tokio::sync::Notify::new(),
+            reads: Mutex::default(),
+            read: tokio::sync::Notify::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        *self.0.lock().expect("socket") = Some(Arc::clone(&socket));
+        Ok(socket)
+    }
+}
+
+/// A tunnel to `peer` carried by a [`ScriptedCarrier`], brought up.
+async fn scripted_tunnel(
+    peer: &WireGuardTestPeer,
+    id: &str,
+) -> (WireGuardTunnelProvider, Arc<ScriptedSocket>) {
+    let mut spec = peer.client_spec(id);
+    spec.persistent_keepalive = None;
+    let carrier = Arc::new(ScriptedCarrier::default());
+    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
+        .with_datagram_transport(carrier.clone());
+    provider.prepare().await.expect("the tunnel comes up");
+    (provider, carrier.socket())
+}
+
+/// A receive error that leaves the socket open, as an ICMP report of an
+/// unreachable host is, costs that read and a rest: the tunnel stays up,
+/// and what the peer sends meanwhile is read once the rest is over.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_host_rests_the_receive_and_keeps_the_tunnel() {
+    let mut options = WireGuardTestPeerOptions::default();
+    options.names.insert(
+        "after.tunnel.test".to_string(),
+        vec![IpAddr::V4(SILENT_ADDRESS)],
+    );
+    let peer = WireGuardTestPeer::start_with(options).await;
+    let (provider, socket) = scripted_tunnel(&peer, "proxy-receive-unreachable").await;
+    let tunnel = current_tunnel(&provider).await;
+
+    socket.push(&[Scripted::Error(std::io::ErrorKind::HostUnreachable)]);
+    socket.until_scripted_reads(1).await;
+    let failed_at = socket.scripted_at()[0].0;
+    let reads_before = socket.reads().len();
+
+    let addresses = provider
+        .resolve_host("after.tunnel.test")
+        .await
+        .expect("the answer is read after the rest");
+    assert_eq!(addresses, vec![IpAddr::V4(SILENT_ADDRESS)]);
+    let later = &socket.reads()[reads_before..];
+    assert!(
+        later.iter().any(|(_, end)| *end == ReadEnd::Packet),
+        "{later:?}"
+    );
+    assert!(
+        later
+            .iter()
+            .all(|(at, _)| *at >= failed_at + super::engine::RECEIVE_REST_FIRST),
+        "a read came during the rest: {later:?}"
+    );
+    assert!(!tunnel.engine.is_stopped());
+    assert!(!tunnel.stack.is_stopped());
+    assert_ne!(tunnel.health(), super::Health::Dead);
+    provider.shutdown().await;
+}
+
+/// Errors in a row double the rest up to its cap, and a good read starts
+/// it again from the first rest.
+#[tokio::test(start_paused = true)]
+async fn receive_errors_in_a_row_double_the_rest_up_to_the_cap() {
+    let peer = WireGuardTestPeer::start().await;
+    let (provider, socket) = scripted_tunnel(&peer, "proxy-receive-backoff").await;
+    let tunnel = current_tunnel(&provider).await;
+    let unreachable = Scripted::Error(std::io::ErrorKind::HostUnreachable);
+
+    socket.push(&[unreachable; 8]);
+    socket.push(&[Scripted::Junk]);
+    socket.until_scripted_reads(9).await;
+    // Read after the junk, so the drain that follows a good read does not
+    // take them.
+    socket.push(&[unreachable; 2]);
+    socket.until_scripted_reads(11).await;
+
+    let at = socket.scripted_at();
+    let gaps: Vec<Duration> = at.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
+    let ms = Duration::from_millis;
+    assert_eq!(
+        gaps[..8],
+        [
+            ms(100),
+            ms(200),
+            ms(400),
+            ms(800),
+            ms(1600),
+            ms(3200),
+            super::engine::RECEIVE_REST_CAP,
+            super::engine::RECEIVE_REST_CAP,
+        ],
+        "{at:?}"
+    );
+    assert_eq!(at[8].1, ReadEnd::Junk);
+    // After the good read, the next error rests the first rest again.
+    assert_eq!(
+        at[10].0 - at[9].0,
+        super::engine::RECEIVE_REST_FIRST,
+        "{at:?}"
+    );
+    assert!(!tunnel.engine.is_stopped());
+    provider.shutdown().await;
+}
+
+/// A socket closed for good ends the engine at once: a broken pipe, a
+/// socket no longer connected, or a carrier that says it has closed.
+#[tokio::test(start_paused = true)]
+async fn a_closed_socket_ends_the_engine_at_once() {
+    let peer = WireGuardTestPeer::start().await;
+    for (index, (kind, closed)) in [
+        (std::io::ErrorKind::BrokenPipe, false),
+        (std::io::ErrorKind::NotConnected, false),
+        (std::io::ErrorKind::Other, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (provider, socket) =
+            scripted_tunnel(&peer, &format!("proxy-receive-closed-{index}")).await;
+        let tunnel = current_tunnel(&provider).await;
+        let started = tokio::time::Instant::now();
+        socket
+            .closed
+            .store(closed, std::sync::atomic::Ordering::Release);
+        socket.push(&[Scripted::Error(kind)]);
+        tunnel.stack.shared().wait_stopped().await;
+        assert_eq!(tokio::time::Instant::now(), started, "{kind:?}");
+        assert!(tunnel.engine.is_stopped(), "{kind:?}");
+        assert_eq!(socket.scripted_at().len(), 1, "{kind:?}");
+        provider.shutdown().await;
+    }
+}
+
+/// A carried datagram too large for a packet buffer is skipped at once,
+/// with no rest, and does not count toward the next rest.
+#[tokio::test(start_paused = true)]
+async fn an_oversized_carried_datagram_is_skipped_without_a_rest() {
+    let peer = WireGuardTestPeer::start().await;
+    let (provider, socket) = scripted_tunnel(&peer, "proxy-receive-oversized").await;
+    let tunnel = current_tunnel(&provider).await;
+    let invalid = Scripted::Error(std::io::ErrorKind::InvalidData);
+    let unreachable = Scripted::Error(std::io::ErrorKind::HostUnreachable);
+
+    socket.push(&[invalid, invalid, unreachable, unreachable]);
+    socket.until_scripted_reads(4).await;
+
+    let at = socket.scripted_at();
+    assert_eq!(at[1].0, at[0].0, "{at:?}");
+    assert_eq!(at[2].0, at[0].0, "{at:?}");
+    assert_eq!(
+        at[3].0 - at[2].0,
+        super::engine::RECEIVE_REST_FIRST,
+        "{at:?}"
+    );
+    assert!(!tunnel.engine.is_stopped());
+    provider.shutdown().await;
+}
