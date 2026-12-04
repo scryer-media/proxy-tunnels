@@ -3310,6 +3310,114 @@ mod link_tests {
         assert_eq!(&heard, b"still here");
     }
 
+    /// Move the paused clock on by `total` in steps of `step`, letting both
+    /// stacks' pumps run after each, until `done` says so.
+    async fn advance_until(total: Duration, step: Duration, mut done: impl FnMut() -> bool) {
+        let mut moved = Duration::ZERO;
+        while moved < total && !done() {
+            tokio::time::advance(step).await;
+            tokio::task::yield_now().await;
+            moved += step;
+        }
+    }
+
+    /// A watched connection that carries nothing for far longer than its
+    /// bound stays open, because the far end answers its probes.
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_silent_connection_whose_far_end_answers_stays_open() {
+        use crate::wireguard::tcp::KEEPALIVE_TIMEOUT;
+        let pair = paused_pair();
+        let mut listener = pair.far.listen(PORT, 1).unwrap();
+        let (accepted, mut dialled) = tokio::join!(listener.accept(), dial(&pair));
+        let mut accepted = accepted.unwrap();
+        dialled.set_keepalive(true);
+
+        advance_until(KEEPALIVE_TIMEOUT * 15, Duration::from_millis(500), || {
+            dialled.socket_state().0 != tcp::State::Established
+        })
+        .await;
+        assert_eq!(dialled.socket_state().0, tcp::State::Established);
+        dialled.write_all(b"still here").await.unwrap();
+        let mut heard = [0u8; 10];
+        accepted.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"still here");
+        accepted.write_all(b"and here").await.unwrap();
+        let mut back = [0u8; 8];
+        dialled.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"and here");
+    }
+
+    /// A watched connection whose far end stops answering fails its pending
+    /// read once the far end has gone unheard for the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_connection_whose_far_end_goes_quiet_fails_its_read_in_the_bound() {
+        use crate::wireguard::tcp::KEEPALIVE_TIMEOUT;
+        let pair = paused_pair();
+        let mut listener = pair.far.listen(PORT, 1).unwrap();
+        let (accepted, mut dialled) = tokio::join!(listener.accept(), dial(&pair));
+        let _accepted = accepted.unwrap();
+        dialled.set_keepalive(true);
+        // Nothing the far side says reaches the dialler from now on.
+        pair.cuts[1].store(true, Ordering::SeqCst);
+        let last_heard = tokio::time::Instant::now();
+
+        let reading = tokio::spawn(async move {
+            let mut buffer = [0u8; 16];
+            let read = dialled.read(&mut buffer).await;
+            (
+                read.map_err(|error| error.kind()),
+                tokio::time::Instant::now(),
+            )
+        });
+        let step = Duration::from_millis(100);
+        advance_until(KEEPALIVE_TIMEOUT * 15, step, || reading.is_finished()).await;
+        let (read, failed_at) = reading.await.unwrap();
+        assert_eq!(read, Err(std::io::ErrorKind::ConnectionReset));
+        let after = failed_at - last_heard;
+        assert!(
+            after >= KEEPALIVE_TIMEOUT && after <= KEEPALIVE_TIMEOUT + step * 2,
+            "ended {after:?} after the far end was last heard"
+        );
+    }
+
+    /// Without the watch, the same silence leaves the connection open and
+    /// its read waiting, as before.
+    #[tokio::test(start_paused = true)]
+    async fn an_unwatched_connection_whose_far_end_goes_quiet_stays_open() {
+        use crate::wireguard::tcp::KEEPALIVE_TIMEOUT;
+        let pair = paused_pair();
+        let mut listener = pair.far.listen(PORT, 1).unwrap();
+        let (accepted, mut dialled) = tokio::join!(listener.accept(), dial(&pair));
+        let _accepted = accepted.unwrap();
+        pair.cuts[1].store(true, Ordering::SeqCst);
+        let state = |dialled: &WgTcpStream| dialled.socket_state().0;
+
+        let mut buffer = [0u8; 16];
+        {
+            let reading = dialled.read(&mut buffer);
+            tokio::pin!(reading);
+            assert!(futures_poll_once(reading.as_mut()).await.is_none());
+            advance_until(KEEPALIVE_TIMEOUT * 15, Duration::from_millis(500), || false).await;
+            assert!(
+                futures_poll_once(reading.as_mut()).await.is_none(),
+                "the read still waits"
+            );
+        }
+        assert_eq!(state(&dialled), tcp::State::Established);
+    }
+
+    /// Poll `future` once: its output if it is ready, `None` if it waits.
+    async fn futures_poll_once<F: std::future::Future + Unpin>(future: F) -> Option<F::Output> {
+        let mut future = future;
+        std::future::poll_fn(|context| {
+            std::task::Poll::Ready(match std::pin::Pin::new(&mut future).poll(context) {
+                std::task::Poll::Ready(output) => Some(output),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
     /// A UDP socket bound on a named port holds that port, and a datagram
     /// another stack sends to that port arrives on it.
     #[tokio::test(start_paused = true)]

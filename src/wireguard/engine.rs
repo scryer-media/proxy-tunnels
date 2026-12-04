@@ -97,6 +97,78 @@ const HOLD_GATHERS: u128 = 2;
 /// again.
 const RATE_WINDOW: Duration = Duration::from_millis(4);
 
+/// How long the receive rests after the first error that leaves its socket
+/// open. Each further error in a row doubles the rest, up to
+/// [`RECEIVE_REST_CAP`]; a good receive starts again from here.
+pub(crate) const RECEIVE_REST_FIRST: Duration = Duration::from_millis(100);
+
+/// The longest the receive rests after an error.
+pub(crate) const RECEIVE_REST_CAP: Duration = Duration::from_secs(5);
+
+/// Whether a receive error means the socket is closed for good, which ends
+/// the engine. Any other error (an ICMP report such as a host or network
+/// that cannot be reached, a refused or filtered path) passes, and the
+/// receive rests and reads again.
+fn closed_for_good(error: &std::io::Error, socket: &TunnelSocket) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
+    ) || socket.is_closed()
+}
+
+/// The rest the receive takes after errors that leave its socket open, and
+/// the errors not yet logged.
+struct ReceiveRest {
+    next: Duration,
+    unlogged: u64,
+}
+
+impl ReceiveRest {
+    fn new() -> Self {
+        Self {
+            next: RECEIVE_REST_FIRST,
+            unlogged: 0,
+        }
+    }
+
+    /// An error a read between passes met; the next logged line counts it.
+    fn note(&mut self) {
+        self.unlogged += 1;
+    }
+
+    /// An error that rests the receive: one line for it and those noted
+    /// since the last, and how long to rest.
+    fn rest(&mut self, error: &std::io::Error, proxy_config_id: &str) -> Duration {
+        self.unlogged += 1;
+        let rest = self.next;
+        tracing::warn!(
+            proxy_config_id,
+            %error,
+            errors = self.unlogged,
+            rest_ms = rest.as_millis() as u64,
+            "the tunnel's UDP socket failed a receive; resting before reading again"
+        );
+        self.unlogged = 0;
+        self.next = (rest * 2).min(RECEIVE_REST_CAP);
+        rest
+    }
+
+    /// A good receive: the next error rests from the start again.
+    fn recovered(&mut self) {
+        self.next = RECEIVE_REST_FIRST;
+    }
+}
+
+/// What woke one turn of the engine's loop.
+enum Turn {
+    /// The socket's read, with what it returned.
+    Read(std::io::Result<()>),
+    /// A rest after a receive error ran out.
+    Rested,
+    /// Anything else: the stack, the timers, or more to send.
+    Other,
+}
+
 /// What one tunnel's engine is built from.
 pub(crate) struct EngineConfig {
     pub(crate) private_key: StaticSecret,
@@ -366,8 +438,8 @@ impl Engine {
         }
     }
 
-    /// Run until `shutdown` is notified, the socket fails or the task is
-    /// aborted. The stack is marked stopped however this ends.
+    /// Run until `shutdown` is notified, the socket closes for good or the
+    /// task is aborted. The stack is marked stopped however this ends.
     pub(crate) async fn run(mut self, shared: Arc<StackShared>, shutdown: Arc<Notify>) {
         let _stop = shared.stop_on_exit();
         let _stop_status = StopStatusOnExit(Arc::clone(&self.status));
@@ -382,6 +454,12 @@ impl Engine {
         tokio::pin!(timer);
         let mut next_tick = tokio::time::Instant::now() + TIMER_TICK;
         let mut arrivals = ArrivalRate::new(tokio::time::Instant::now());
+        // While it runs, only the receive waits; timers, sends and the stack
+        // carry on.
+        let rest_timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(rest_timer);
+        let mut resting = false;
+        let mut rest = ReceiveRest::new();
 
         self.initiate(&mut wire);
         loop {
@@ -429,19 +507,40 @@ impl Engine {
             };
             timer.as_mut().reset(wake_at);
 
-            let received = tokio::select! {
+            let turn = tokio::select! {
                 biased;
                 () = &mut stopped => break,
-                received = self.recv.recv_many_from(&mut recv_batch, &mut pool, &mut datagrams) => {
-                    if let Err(error) = received {
-                        tracing::debug!(%error, "the tunnel's UDP socket failed");
-                        break;
-                    }
+                read = self.recv.recv_many_from(&mut recv_batch, &mut pool, &mut datagrams),
+                    if !resting => Turn::Read(read),
+                () = &mut rest_timer, if resting => Turn::Rested,
+                () = &mut woken => Turn::Other,
+                () = &mut timer => Turn::Other,
+                () = tokio::task::yield_now(), if immediate => Turn::Other,
+            };
+            // Only a socket closed for good ends the engine. Any other error
+            // costs that read, and the receive rests before the next.
+            let received = match turn {
+                Turn::Read(Ok(())) => {
+                    rest.recovered();
                     true
                 }
-                () = &mut woken => false,
-                () = &mut timer => false,
-                () = tokio::task::yield_now(), if immediate => false,
+                Turn::Read(Err(error)) if closed_for_good(&error, &self.recv) => {
+                    tracing::debug!(%error, "the tunnel's UDP socket closed");
+                    break;
+                }
+                Turn::Read(Err(error)) => {
+                    let pause = rest.rest(&error, shared.config().proxy_config_id.as_str());
+                    rest_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + pause);
+                    resting = true;
+                    false
+                }
+                Turn::Rested => {
+                    resting = false;
+                    false
+                }
+                Turn::Other => false,
             };
             // A short read on a busy link waits a hold for the rest of the
             // link's datagrams to queue behind it: see `RECEIVE_HOLD`. The
@@ -480,6 +579,11 @@ impl Engine {
                         &mut datagrams,
                     )),
                 };
+                // An error here stops the drain; the next turn's read meets
+                // whatever follows it and decides.
+                if matches!(read, Some(Err(_))) {
+                    rest.note();
+                }
                 if !matches!(read, Some(Ok(()))) || datagrams.is_empty() {
                     break;
                 }
