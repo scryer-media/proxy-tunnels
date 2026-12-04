@@ -958,7 +958,7 @@ fn the_test_addresses_are_private_and_distinct() {
     assert_ne!(TEST_PEER_ADDRESS, crate::wireguard::TEST_CLIENT_ADDRESS);
 }
 
-/// What `replace_tunnel` and a stale-session rebuild do: a new device and a
+/// What a rebuild after a dead engine or carrier does: a new device and a
 /// new stack, same key, same peer, same tunnel address, on the same task. The
 /// far side still holds the previous stack's connections in their closing
 /// states, so this only works if the new stack does not reuse their ports.
@@ -1325,10 +1325,10 @@ enum RelayPasses {
 /// datagrams as `passes` says, and records on the tokio clock when each
 /// handshake initiation reached it.
 ///
-/// While an initiation it passed waits for the peer's answer, the relay
-/// holds the paused clock still (a running blocking task stops it from
-/// advancing), so the answer arrives at the moment it was sent on the tokio
-/// clock however long the peer took on the real one.
+/// While an initiation it passed waits for the peer's handshake response,
+/// the relay holds the paused clock still (a running blocking task stops it
+/// from advancing), so the answer arrives at the moment it was sent on the
+/// tokio clock however long the peer took on the real one.
 struct InitiationRelay {
     address: SocketAddr,
     initiations: Arc<Mutex<Vec<tokio::time::Instant>>>,
@@ -1399,7 +1399,11 @@ impl InitiationRelay {
                 }
                 if let Some(client) = client {
                     let _ = socket.send_to(datagram, client).await;
-                    let _ = answered.send(());
+                    // Only a handshake response answers an initiation; the
+                    // peer's other datagrams must not free a later hold.
+                    if datagram.first() == Some(&2) {
+                        let _ = answered.send(());
+                    }
                 }
             }
         });
@@ -1702,4 +1706,335 @@ async fn each_address_left_gets_an_even_share_of_the_budget() {
     assert_eq!(super::share_of(deadline, 0), Duration::from_secs(9));
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(super::share_of(deadline, 2), Duration::ZERO);
+}
+
+/// An address inside the tunnel that is not the peer's: the peer's stack
+/// drops whatever is sent there without a word.
+const SILENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 63, 0, 9);
+
+/// The port inside the peer whose datagrams [`UdpEcho`] answers.
+const ECHO_PORT: u16 = 7007;
+
+/// Longest a [`ClockHold`] holds, on the real clock: a failure bound only.
+const HOLD_BOUND: Duration = Duration::from_secs(30);
+
+/// Holds the paused clock still while it lives (a running blocking task
+/// stops tokio from advancing it), so a check that crosses real sockets is
+/// not overtaken by timers on the tokio clock. Released after
+/// [`HOLD_BOUND`] at most, so a check that never completes runs into its
+/// own timeout instead of hanging.
+struct ClockHold {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl ClockHold {
+    fn new() -> Self {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = released.recv_timeout(HOLD_BOUND);
+        });
+        Self { _release: release }
+    }
+}
+
+/// A loopback UDP service that sends every datagram back where it came from.
+struct UdpEcho {
+    address: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UdpEcho {
+    async fn start() -> Self {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("the echo binds");
+        let address = socket.local_addr().expect("the echo's address");
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0u8; 2048];
+            while let Ok((read, from)) = socket.recv_from(&mut buffer).await {
+                let _ = socket.send_to(&buffer[..read], from).await;
+            }
+        });
+        Self { address, task }
+    }
+}
+
+impl Drop for UdpEcho {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A peer that relays its [`ECHO_PORT`] to `echo`.
+async fn echo_peer(echo: &UdpEcho, names: &[(&str, Ipv4Addr)]) -> WireGuardTestPeer {
+    let mut options = WireGuardTestPeerOptions {
+        udp_forward: Some((ECHO_PORT, echo.address)),
+        ..WireGuardTestPeerOptions::default()
+    };
+    for (name, address) in names {
+        options
+            .names
+            .insert((*name).to_string(), vec![IpAddr::V4(*address)]);
+    }
+    WireGuardTestPeer::start_with(options).await
+}
+
+/// Send `payload` from `socket` to the peer's echo and return what came
+/// back.
+async fn echoed(socket: &Arc<dyn crate::endpoint::DatagramSocket>, payload: &[u8]) -> Vec<u8> {
+    let _hold = ClockHold::new();
+    let echo = SocketAddr::new(IpAddr::V4(TEST_PEER_ADDRESS), ECHO_PORT);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        socket.send_to(payload, echo).await.expect("send");
+        let mut buffer = vec![0u8; 2048];
+        let (read, from) = socket.recv_from(&mut buffer).await.expect("receive");
+        assert_eq!(from, echo);
+        buffer.truncate(read);
+        buffer
+    })
+    .await
+    .expect("the echo answers")
+}
+
+/// The peer connects to `listener` from its side of the tunnel, and a few
+/// bytes cross.
+async fn accepts_from_the_peer(
+    listener: &mut crate::wireguard::WgTcpListener,
+    peer: &WireGuardTestPeer,
+) {
+    let _hold = ClockHold::new();
+    let port = listener.local_addr().port();
+    let (accepted, dialed) = tokio::join!(listener.accept(), peer.dial_client(port));
+    let mut accepted = accepted.expect("accept");
+    let mut dialed = dialed.expect("the peer dials the client inside the tunnel");
+    dialed.write_all(b"ping").await.expect("write");
+    let mut inbound = [0u8; 4];
+    accepted.read_exact(&mut inbound).await.expect("read");
+    assert_eq!(&inbound, b"ping");
+}
+
+/// The provider's current tunnel.
+async fn current_tunnel(provider: &WireGuardTunnelProvider) -> Arc<super::WgTunnel> {
+    provider
+        .tunnel
+        .lock()
+        .await
+        .clone()
+        .expect("a current tunnel")
+}
+
+/// A tunnel whose last handshake is older than `RECENT_HANDSHAKE` and that
+/// carries nothing back while a dial goes unanswered handshakes again in
+/// place: the same tunnel, its stack running, a UDP socket bound before still
+/// carrying datagrams, and one new handshake.
+#[tokio::test(start_paused = true)]
+async fn a_silent_destination_on_an_old_session_keeps_the_tunnel_and_its_sockets() {
+    let echo = UdpEcho::start().await;
+    let peer = echo_peer(&echo, &[]).await;
+    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let mut spec = relayed_spec(&peer, &relay, "proxy-silent-old-session");
+    spec.request_timeout = Duration::from_secs(20);
+    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+
+    let socket = provider.bind_datagrams(0).await.expect("bind");
+    assert_eq!(echoed(&socket, b"before").await, b"before");
+    let tunnel = current_tunnel(&provider).await;
+    tunnel
+        .engine
+        .age(super::RECENT_HANDSHAKE + Duration::from_secs(60));
+    let handshakes = tunnel.engine.handshakes();
+
+    let error = provider
+        .dial(&SILENT_ADDRESS.to_string(), 80)
+        .await
+        .err()
+        .expect("a silent destination must not connect");
+    assert!(
+        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        "{error}"
+    );
+    assert!(
+        Arc::ptr_eq(&current_tunnel(&provider).await, &tunnel),
+        "the tunnel is kept"
+    );
+    assert!(!tunnel.stack.is_stopped(), "the stack still runs");
+    assert_eq!(
+        tunnel.engine.handshakes(),
+        handshakes + 1,
+        "one new handshake on the same engine"
+    );
+    assert_eq!(
+        relay.initiations().len(),
+        2,
+        "the bring-up's and the new one"
+    );
+    assert_eq!(echoed(&socket, b"after").await, b"after");
+    provider.shutdown().await;
+}
+
+/// A dial whose name the tunnel resolved, so the peer answered during it,
+/// and whose address then stays silent, is the destination's failure: no
+/// new handshake, the same tunnel.
+#[tokio::test(start_paused = true)]
+async fn a_silent_destination_after_an_answer_through_the_tunnel_costs_no_handshake() {
+    let echo = UdpEcho::start().await;
+    let peer = echo_peer(&echo, &[("silent.tunnel.test", SILENT_ADDRESS)]).await;
+    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let mut spec = relayed_spec(&peer, &relay, "proxy-silent-after-answer");
+    spec.request_timeout = Duration::from_secs(20);
+    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+
+    provider.prepare().await.expect("the tunnel comes up");
+    let tunnel = current_tunnel(&provider).await;
+    tunnel
+        .engine
+        .age(super::RECENT_HANDSHAKE + Duration::from_secs(60));
+    let handshakes = tunnel.engine.handshakes();
+
+    let error = provider
+        .dial("silent.tunnel.test", 80)
+        .await
+        .err()
+        .expect("a silent destination must not connect");
+    assert!(
+        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        "{error}"
+    );
+    assert_eq!(peer.dns_queries(), vec!["silent.tunnel.test".to_string()]);
+    assert!(Arc::ptr_eq(&current_tunnel(&provider).await, &tunnel));
+    assert_eq!(tunnel.engine.handshakes(), handshakes, "no new handshake");
+    assert_eq!(relay.initiations().len(), 1, "only the bring-up's");
+    provider.shutdown().await;
+}
+
+/// A session that went unrenewed past WireGuard's expiry, its keys gone as
+/// gotatun drops them, is brought back by a new handshake on the same
+/// tunnel. A listener and a UDP socket from before keep working, and the
+/// listener's port still counts as listened on while the session is out.
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_handshakes_again_and_keeps_its_listener_and_socket() {
+    let echo = UdpEcho::start().await;
+    let peer = echo_peer(&echo, &[]).await;
+    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let mut spec = relayed_spec(&peer, &relay, "proxy-expired-session");
+    spec.request_timeout = Duration::from_secs(20);
+    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+
+    let mut listener = provider.listen(0, 2).await.expect("listen");
+    let port = listener.local_addr().port();
+    let socket = provider.bind_datagrams(0).await.expect("bind");
+    accepts_from_the_peer(&mut listener, &peer).await;
+    assert_eq!(echoed(&socket, b"before").await, b"before");
+
+    let tunnel = current_tunnel(&provider).await;
+    let handshakes = tunnel.engine.handshakes();
+    tunnel
+        .engine
+        .age(super::SESSION_EXPIRY + Duration::from_secs(60));
+    tunnel.engine.forget(tunnel.stack.shared());
+    assert_eq!(tunnel.health(), super::Health::Stale);
+    assert!(
+        provider.listens_on(port).await,
+        "an expired session keeps its listener"
+    );
+
+    provider
+        .prepare()
+        .await
+        .expect("a new handshake brings the session back");
+    assert!(
+        Arc::ptr_eq(&current_tunnel(&provider).await, &tunnel),
+        "the tunnel is kept"
+    );
+    assert_eq!(tunnel.health(), super::Health::Alive);
+    assert_eq!(tunnel.engine.handshakes(), handshakes + 1);
+    assert!(!tunnel.stack.is_stopped());
+    // The echo first: the peer, as the responder, sends on the new session
+    // only once the client's first packets on it have arrived, and still
+    // holds the old one, which the client forgot. The echo's answer comes
+    // back on the new session, so the peer's dial that follows does too.
+    assert_eq!(echoed(&socket, b"after").await, b"after");
+    accepts_from_the_peer(&mut listener, &peer).await;
+    provider.shutdown().await;
+}
+
+/// A peer that no longer answers fails the new handshake with the connect
+/// error, and the tunnel stays as it is, for gotatun's own retries and the
+/// next request.
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_whose_peer_is_gone_fails_and_keeps_the_tunnel() {
+    let peer = WireGuardTestPeer::start().await;
+    let mut spec = peer.client_spec("proxy-expired-peer-gone");
+    spec.persistent_keepalive = None;
+    spec.request_timeout = Duration::from_secs(4);
+    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    provider.prepare().await.expect("the tunnel comes up");
+    let tunnel = current_tunnel(&provider).await;
+    drop(peer);
+
+    tunnel
+        .engine
+        .age(super::SESSION_EXPIRY + Duration::from_secs(60));
+    let error = provider
+        .prepare()
+        .await
+        .expect_err("a peer that is gone does not answer");
+    assert!(
+        matches!(&error, TunnelError::WireGuardConnect { .. }),
+        "{error}"
+    );
+    assert!(Arc::ptr_eq(&current_tunnel(&provider).await, &tunnel));
+    assert_eq!(tunnel.health(), super::Health::Stale);
+    assert!(!tunnel.stack.is_stopped());
+    provider.shutdown().await;
+}
+
+/// A tunnel whose engine stopped can never move a packet again: its
+/// listener and sockets fail with the stopped tunnel's error, and the next
+/// request brings up a new tunnel.
+#[tokio::test]
+async fn a_tunnel_whose_engine_stopped_fails_its_sockets_and_is_replaced() {
+    let echo = UdpEcho::start().await;
+    let peer = echo_peer(&echo, &[]).await;
+    let provider = WireGuardTunnelProvider::new(
+        peer.client_spec("proxy-engine-stopped"),
+        Arc::new(NoopTunnelObserver),
+    );
+    let mut listener = provider.listen(0, 2).await.expect("listen");
+    let port = listener.local_addr().port();
+    let socket = provider.bind_datagrams(0).await.expect("bind");
+    let tunnel = current_tunnel(&provider).await;
+
+    tunnel.pump.abort();
+    let accepted = listener.accept().await;
+    assert!(
+        matches!(&accepted, Err(error) if error.to_string().contains("the tunnel has stopped")),
+        "{:?}",
+        accepted.err()
+    );
+    let sent = socket
+        .send_to(
+            b"after",
+            SocketAddr::new(IpAddr::V4(TEST_PEER_ADDRESS), ECHO_PORT),
+        )
+        .await;
+    assert!(
+        matches!(&sent, Err(error) if error.to_string().contains("the tunnel has stopped")),
+        "{sent:?}"
+    );
+    assert_eq!(tunnel.health(), super::Health::Dead);
+    assert!(!provider.listens_on(port).await);
+
+    provider.prepare().await.expect("a new tunnel comes up");
+    let replaced = current_tunnel(&provider).await;
+    assert!(
+        !Arc::ptr_eq(&replaced, &tunnel),
+        "the stopped tunnel is replaced"
+    );
+    let socket = provider
+        .bind_datagrams(0)
+        .await
+        .expect("bind on the new tunnel");
+    assert_eq!(echoed(&socket, b"again").await, b"again");
+    provider.shutdown().await;
 }
