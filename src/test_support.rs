@@ -100,6 +100,12 @@ pub struct SshServerOptions {
     pub authorized_key_pem: Option<&'static str>,
     /// When true, every `direct-tcpip` request is refused.
     pub refuse_forwarding: bool,
+    /// Key exchange algorithms the double offers, most preferred first. `None`
+    /// offers russh's default list. The server-side extension markers
+    /// (`ext-info-s`, strict kex) are always added, so a list only needs to
+    /// name real key exchanges, e.g. `["curve25519-sha256"]` for a server
+    /// without the post-quantum hybrid.
+    pub kex_algorithms: Option<Vec<&'static str>>,
 }
 
 impl Default for SshServerOptions {
@@ -110,6 +116,7 @@ impl Default for SshServerOptions {
             password: Some("s3cret".to_string()),
             authorized_key_pem: Some(CLIENT_ED25519_PEM),
             refuse_forwarding: false,
+            kex_algorithms: None,
         }
     }
 }
@@ -154,8 +161,27 @@ impl SshServerDouble {
                 .to_string()
         });
 
+        let preferred = match options.kex_algorithms.as_deref() {
+            None => russh::Preferred::DEFAULT,
+            Some(names) => {
+                let mut kex = names
+                    .iter()
+                    .map(|name| {
+                        russh::kex::Name::try_from(*name)
+                            .unwrap_or_else(|()| panic!("unknown key exchange {name}"))
+                    })
+                    .collect::<Vec<_>>();
+                kex.push(russh::kex::EXTENSION_SUPPORT_AS_SERVER);
+                kex.push(russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER);
+                russh::Preferred {
+                    kex: std::borrow::Cow::Owned(kex),
+                    ..russh::Preferred::DEFAULT
+                }
+            }
+        };
         let config = Arc::new(server::Config {
             keys: vec![host_key],
+            preferred,
             // Tests must not pay russh's constant-time rejection delay.
             auth_rejection_time: std::time::Duration::from_millis(1),
             auth_rejection_time_initial: Some(std::time::Duration::from_millis(1)),

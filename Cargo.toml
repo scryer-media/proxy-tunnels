@@ -25,12 +25,18 @@ http3 = ["dep:bytes", "dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:ru
 # compression, useless for proxied HTTPS) and `rsa` (which pulls an RSA
 # release candidate). Ed25519 is the only accepted private-key and host-key
 # type, so the NIST curve stack, the classic DH groups and AES-CBC stay out
-# too, and so does the ML-KEM hybrid key exchange for now: key exchange is
-# `curve25519-sha256` only. `aes-gcm` costs no crates.
+# too. `aes-gcm` costs no crates.
+#
+# `ml-kem` turns on the `mlkem768x25519-sha256` post-quantum hybrid key
+# exchange (RustCrypto `ml-kem`, with `sha3`/`keccak` for its hashing). russh's
+# default preference list then offers it first and `curve25519-sha256` second,
+# so a server that has the hybrid uses it and one that does not still connects
+# over plain curve25519. Apart from curve25519's pre-RFC 8731 alias
+# (`curve25519-sha256@libssh.org`), nothing else is offered for key exchange.
 #
 # Pinned to a fork until the algorithm feature gates land upstream
 # (https://github.com/Eugeny/russh/pull/777); go back to crates.io then.
-russh = { git = "https://github.com/NZBMan/russh.git", tag = "v0.65.3-algorithm-gates.1", default-features = false, features = ["aws-lc-rs", "aes-gcm"] }
+russh = { git = "https://github.com/NZBMan/russh.git", tag = "v0.65.3-algorithm-gates.1", default-features = false, features = ["aws-lc-rs", "aes-gcm", "ml-kem"] }
 # The WireGuard half. `gotatun` owns the protocol — handshakes, encryption,
 # rekeying, keepalives, peers, timers — and the Tokio UDP transport; `smoltcp`
 # owns IP/TCP/UDP/DNS above it. Neither ever touches an OS interface: the two

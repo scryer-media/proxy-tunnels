@@ -75,6 +75,8 @@ pub struct SshTunnelProvider {
     transport: Arc<dyn crate::endpoint::EndpointTransport>,
     source: Mutex<Option<std::net::SocketAddr>>,
     host_key: Arc<Mutex<HostKeyState>>,
+    /// The key exchange algorithm the latest handshake or rekey settled on.
+    negotiated_kex: Arc<Mutex<Option<String>>>,
     session: tokio::sync::Mutex<Option<Arc<client::Handle<SshClientHandler>>>>,
     closed: std::sync::atomic::AtomicBool,
 }
@@ -90,6 +92,7 @@ impl SshTunnelProvider {
             transport: Arc::new(crate::endpoint::SystemEndpointTransport),
             source: Mutex::new(None),
             host_key: Arc::new(Mutex::new(HostKeyState::default())),
+            negotiated_kex: Arc::new(Mutex::new(None)),
             session: tokio::sync::Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -138,15 +141,7 @@ impl SshTunnelProvider {
         )?;
 
         let config = Arc::new(client::Config {
-            // russh's default preference list advertises RSA host-key
-            // algorithms, which this build cannot verify (no `rsa` feature),
-            // and ECDSA is compiled out the same way. Advertising only what we
-            // can check turns "signature verification failed" into an honest
-            // "no matching host key algorithm".
-            preferred: russh::Preferred {
-                key: Cow::Owned(vec![Algorithm::Ed25519]),
-                ..russh::Preferred::DEFAULT
-            },
+            preferred: client_preferred(),
             keepalive_interval: Some(KEEPALIVE_INTERVAL),
             keepalive_max: KEEPALIVE_MAX,
             nodelay: true,
@@ -162,6 +157,7 @@ impl SshTunnelProvider {
             pinned: self.spec.pinned_host_key.clone(),
             state: Arc::clone(&self.host_key),
             presented: Arc::clone(&presented),
+            negotiated_kex: Arc::clone(&self.negotiated_kex),
         };
 
         // One deadline covers the dial, the key exchange and authentication,
@@ -442,6 +438,8 @@ struct SshClientHandler {
     /// Where this handshake leaves the key it accepted, for `connect` to
     /// commit once authentication succeeded.
     presented: Arc<Mutex<Option<String>>>,
+    /// Where each completed key exchange records the algorithm it used.
+    negotiated_kex: Arc<Mutex<Option<String>>>,
 }
 
 impl client::Handler for SshClientHandler {
@@ -477,6 +475,43 @@ impl client::Handler for SshClientHandler {
         }
         *self.presented.lock().expect("presented host key") = Some(actual);
         Ok(true)
+    }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let kex = names.kex.as_ref();
+        tracing::debug!(
+            host = self.host.as_str(),
+            port = self.port,
+            kex,
+            cipher = names.cipher.as_ref(),
+            "SSH key exchange completed"
+        );
+        *self.negotiated_kex.lock().expect("negotiated kex") = Some(kex.to_string());
+        Ok(())
+    }
+}
+
+/// The algorithms the client offers.
+///
+/// Key exchange is russh's default list, which with the `ml-kem` feature is
+/// `mlkem768x25519-sha256` first and `curve25519-sha256` after it, followed by
+/// the `ext-info-c` and strict-kex markers. A server with the post-quantum
+/// hybrid therefore uses it, and one without it falls back to curve25519.
+///
+/// Host keys are narrowed to Ed25519: russh's default list advertises RSA
+/// host-key algorithms, which this build cannot verify (no `rsa` feature), and
+/// ECDSA is compiled out the same way. Advertising only what we can check
+/// turns "signature verification failed" into an honest "no matching host key
+/// algorithm".
+fn client_preferred() -> russh::Preferred {
+    russh::Preferred {
+        key: Cow::Owned(vec![Algorithm::Ed25519]),
+        ..russh::Preferred::DEFAULT
     }
 }
 
@@ -660,6 +695,74 @@ mod tests {
         );
         assert!(provider.source_address().unwrap().ip().is_loopback());
         provider.shutdown().await;
+    }
+
+    #[test]
+    fn the_client_offers_the_post_quantum_hybrid_first_and_curve25519_after_it() {
+        let preferred = client_preferred();
+        let offered = preferred
+            .kex
+            .iter()
+            .map(|name| name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            offered,
+            [
+                "mlkem768x25519-sha256",
+                "curve25519-sha256",
+                "curve25519-sha256@libssh.org",
+                "ext-info-c",
+                "ext-info-s",
+                "kex-strict-c-v00@openssh.com",
+                "kex-strict-s-v00@openssh.com",
+            ]
+        );
+    }
+
+    /// Establish the provider's session and report the key exchange it used.
+    async fn negotiated_kex_against(server: &SshServerDouble, proxy_config_id: &str) -> String {
+        let provider = SshTunnelProvider::new(
+            crate::test_support::spec_for(proxy_config_id, &server.host(), server.port()),
+            Arc::new(RecordingObserver::default()),
+        );
+        provider.session().await.expect("session");
+        // Authentication only succeeds after the key exchange has finished,
+        // so the record is already in place here.
+        let kex = provider
+            .negotiated_kex
+            .lock()
+            .expect("negotiated kex")
+            .clone()
+            .expect("a key exchange completed");
+        provider.shutdown().await;
+        kex
+    }
+
+    #[tokio::test]
+    async fn a_server_offering_the_post_quantum_hybrid_negotiates_it() {
+        let server = SshServerDouble::start(SshServerOptions {
+            kex_algorithms: Some(vec!["mlkem768x25519-sha256", "curve25519-sha256"]),
+            ..SshServerOptions::default()
+        })
+        .await;
+        assert_eq!(
+            negotiated_kex_against(&server, "proxy-pq").await,
+            "mlkem768x25519-sha256"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_curve25519_only_server_still_connects() {
+        let server = SshServerDouble::start(SshServerOptions {
+            kex_algorithms: Some(vec!["curve25519-sha256"]),
+            ..SshServerOptions::default()
+        })
+        .await;
+        assert_eq!(
+            negotiated_kex_against(&server, "proxy-classic").await,
+            "curve25519-sha256"
+        );
+        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
     }
 
     #[tokio::test]
@@ -879,6 +982,7 @@ mod tests {
             pinned: None,
             state: Arc::clone(&state),
             presented: Arc::clone(&presented),
+            negotiated_kex: Arc::new(Mutex::new(None)),
         };
         let first = public_key_of(crate::test_support::HOST_ED25519_PEM);
         assert!(
