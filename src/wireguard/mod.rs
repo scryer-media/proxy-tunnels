@@ -109,9 +109,10 @@ pub use test_peer::{
 
 pub(crate) use stack::StackConfig;
 
-/// gotatun's own point of no return: after three times `REJECT_AFTER_TIME`
-/// with no handshake it clears its keys and the session is unrecoverable.
-/// A tunnel that has been silent for this long is dead, not slow.
+/// gotatun's own point of no return for a session: after three times
+/// `REJECT_AFTER_TIME` with no handshake it clears its keys, and its timers
+/// do nothing more until a packet is sent. A tunnel whose session is this old
+/// handshakes again before it is used ([`Health::Stale`]).
 const SESSION_EXPIRY: Duration = Duration::from_secs(180 * 3);
 
 /// How often to look for the first handshake while bringing a tunnel up.
@@ -156,8 +157,7 @@ thread_local! {
 /// recently than this has proven, cryptographically, that it is alive, so a
 /// dial that answered nothing inside such a window is the *destination*
 /// keeping quiet (a firewalled port drops SYNs without a word), not the
-/// tunnel. Rebuilding the session for every such dial would churn a healthy
-/// tunnel on every unreachable host behind it.
+/// tunnel, and such a dial gets the whole request timeout.
 const RECENT_HANDSHAKE: Duration = Duration::from_secs(120);
 
 /// How many of an endpoint name's addresses a bring-up tries, in the order
@@ -228,8 +228,14 @@ struct WgTunnel {
     /// The engine's task. It owns the UDP socket and the WireGuard session;
     /// once it ends, the stack is stopped and nothing moves again.
     pump: tokio::task::JoinHandle<()>,
-    /// What the engine reports: when it last completed a handshake.
+    /// What the engine reports: when it last completed a handshake, and
+    /// whether it still hears from the peer.
     engine: Arc<engine::EngineStatus>,
+    /// Held while a new handshake is asked for and awaited, so callers that
+    /// find the session stale at once share one handshake.
+    renewing: tokio::sync::Mutex<()>,
+    /// The peer address this tunnel sends to.
+    endpoint: SocketAddr,
     shutdown: Arc<Notify>,
     handshake_at: Duration,
     /// The socket this tunnel rides on when it is carried by another
@@ -250,32 +256,59 @@ struct WgTunnel {
     worker: Option<worker::TunnelWorker>,
 }
 
+/// What state a tunnel is in, as far as using it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    /// The engine has stopped, or the carrier beneath has closed. Nothing
+    /// will move on this stack again, and only a new tunnel helps.
+    Dead,
+    /// The session has gone unrenewed past WireGuard's own expiry, so gotatun
+    /// has thrown its keys away. The stack and its sockets are fine; a new
+    /// handshake on the same engine brings the session back.
+    Stale,
+    /// Up, with a session.
+    Alive,
+}
+
 impl WgTunnel {
-    /// Whether this tunnel is still worth dialling on.
-    ///
-    /// Two ways to be dead: the engine stopped, or the peer has gone quiet
-    /// for longer than WireGuard itself will tolerate, at which point gotatun
-    /// has thrown its keys away and no amount of waiting brings the session
-    /// back.
-    async fn is_alive(&self) -> bool {
-        if self.pump.is_finished() {
-            return false;
-        }
-        if self
-            .carrier
-            .as_ref()
-            .is_some_and(|carrier| carrier.is_closed())
+    fn health(&self) -> Health {
+        if self.pump.is_finished()
+            || self.engine.is_stopped()
+            || self
+                .carrier
+                .as_ref()
+                .is_some_and(|carrier| carrier.is_closed())
         {
-            return false;
+            return Health::Dead;
         }
         match self.last_handshake_age() {
-            Some(age) => age < SESSION_EXPIRY,
-            None => false,
+            Some(age) if age < SESSION_EXPIRY => Health::Alive,
+            _ => Health::Stale,
         }
     }
 
     fn last_handshake_age(&self) -> Option<Duration> {
         self.engine.last_handshake_age()
+    }
+
+    /// Have the engine handshake again on this same tunnel, by `deadline`.
+    /// The stack, its sockets and the engine all stay; only the session is
+    /// new. Whether the peer answered.
+    ///
+    /// Callers that ask at once share one handshake: a caller that waited
+    /// for another's to finish takes that one rather than starting another,
+    /// which would void the answer the first is waiting for.
+    async fn rehandshake(&self, deadline: tokio::time::Instant) -> bool {
+        let before = self.engine.handshakes();
+        let Ok(_renewing) = tokio::time::timeout_at(deadline, self.renewing.lock()).await else {
+            return false;
+        };
+        if self.engine.handshakes() > before {
+            return true;
+        }
+        let before = self.engine.handshakes();
+        self.engine.rekey(self.stack.shared());
+        self.engine.await_handshake_after(before, deadline).await
     }
 }
 
@@ -414,8 +447,10 @@ impl WireGuardTunnelProvider {
     /// up if it is not. `0` picks a free ephemeral port; the listener's
     /// [`WgTcpListener::local_addr`] says which.
     ///
-    /// The listener belongs to the tunnel that is current now. When that
-    /// tunnel is replaced (a silent peer, a retire) its stack stops and
+    /// The listener belongs to the tunnel that is current now. A new
+    /// handshake, after a silence or an expired session, keeps the tunnel and
+    /// the listener. When the tunnel itself ends (a retire, its engine or the
+    /// carrier beneath stopping) its stack stops and
     /// [`WgTcpListener::accept`] fails, so a caller that wants to keep
     /// listening listens again, on the new tunnel.
     pub async fn listen(&self, port: u16, backlog: usize) -> Result<WgTcpListener, TunnelError> {
@@ -481,13 +516,14 @@ impl WireGuardTunnelProvider {
         self.dial_sized(host, port, Some(buffers)).await
     }
 
-    /// Whether the tunnel that is current now is alive and a listener inside
-    /// it holds `port`. Never brings a tunnel up: with no live tunnel, nothing
-    /// listens.
+    /// Whether the tunnel that is current now is running and a listener
+    /// inside it holds `port`. Never brings a tunnel up: with no running
+    /// tunnel, nothing listens. A tunnel whose session has expired still
+    /// counts: its listener stays, and the next handshake serves it again.
     pub async fn listens_on(&self, port: u16) -> bool {
         let guard = self.tunnel.lock().await;
         match guard.as_ref() {
-            Some(tunnel) => tunnel.is_alive().await && tunnel.stack.listening_on(port),
+            Some(tunnel) => tunnel.health() != Health::Dead && tunnel.stack.listening_on(port),
             None => false,
         }
     }
@@ -537,28 +573,24 @@ impl WireGuardTunnelProvider {
 
     /// The tunnel's stack, bringing the tunnel up if there is none.
     ///
-    /// Also the place a dead tunnel is noticed: a device whose peer has been
-    /// silent past WireGuard's own expiry is replaced here rather than being
-    /// discovered by a dial that then has to unwind.
+    /// Also the place an expired session is noticed: a tunnel whose session
+    /// has gone unrenewed past WireGuard's own expiry handshakes again here,
+    /// on the same stack, rather than being discovered by a dial that then
+    /// has to unwind.
     async fn tunnel(&self) -> Result<Arc<WgTunnel>, TunnelError> {
-        let mut guard = self.tunnel.lock().await;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(TunnelError::Engine("tunnel provider stopped".into()));
-        }
-        if let Some(existing) = guard.as_ref() {
-            if existing.is_alive().await {
-                return Ok(Arc::clone(existing));
+        let current = {
+            let guard = self.tunnel.lock().await;
+            if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(TunnelError::Engine("tunnel provider stopped".into()));
             }
-            tracing::debug!(
-                proxy_config_id = self.spec.proxy_config_id.as_str(),
-                tunnel = self.spec.describe().as_str(),
-                "the WireGuard session went stale; bringing the tunnel up again"
-            );
-            *guard = None;
+            guard.clone()
+        };
+        let deadline = self.request_deadline();
+        match current {
+            Some(tunnel) if tunnel.health() == Health::Alive => Ok(tunnel),
+            Some(tunnel) => self.recover(&tunnel, deadline).await,
+            None => self.rebuild(None, deadline).await,
         }
-        let tunnel = Arc::new(self.bring_up(self.request_deadline()).await?);
-        *guard = Some(Arc::clone(&tunnel));
-        Ok(tunnel)
     }
 
     /// When a request that starts now must be done by.
@@ -566,11 +598,72 @@ impl WireGuardTunnelProvider {
         tokio::time::Instant::now() + self.spec.request_timeout
     }
 
-    /// Drop `stale` if it is still the current tunnel, and build a new one
-    /// by `deadline`.
-    async fn replace_tunnel(
+    /// Bring `suspect`'s session back by `deadline`, keeping its stack and
+    /// every socket on it.
+    ///
+    /// A tunnel whose engine still runs handshakes again in place. Only a
+    /// tunnel that can never move a packet again (its engine stopped, or the
+    /// carrier beneath closed) is replaced, and so is one whose endpoint name
+    /// no longer resolves to the address it sends to, when the peer did not
+    /// answer there. Otherwise a peer that does not answer leaves the tunnel
+    /// as it is, gotatun's own timers still retrying, and the request fails.
+    async fn recover(
         &self,
-        stale: &Arc<WgTunnel>,
+        suspect: &Arc<WgTunnel>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<WgTunnel>, TunnelError> {
+        if suspect.health() != Health::Dead {
+            tracing::debug!(
+                proxy_config_id = self.spec.proxy_config_id.as_str(),
+                tunnel = self.spec.describe().as_str(),
+                "handshaking again with the WireGuard peer"
+            );
+            if suspect.rehandshake(deadline).await {
+                return Ok(Arc::clone(suspect));
+            }
+            if suspect.health() != Health::Dead && !self.endpoint_moved(suspect, deadline).await {
+                return Err(TunnelError::WireGuardConnect {
+                    host: self.spec.endpoint_host.clone(),
+                    port: self.spec.endpoint_port,
+                    detail: format!(
+                        "the peer did not answer a new handshake within {}s; the tunnel stays up \
+                         and keeps trying",
+                        self.spec.request_timeout.as_secs().max(1)
+                    ),
+                });
+            }
+        }
+        tracing::debug!(
+            proxy_config_id = self.spec.proxy_config_id.as_str(),
+            tunnel = self.spec.describe().as_str(),
+            "the WireGuard tunnel can no longer carry packets; bringing it up again"
+        );
+        self.rebuild(Some(suspect), deadline).await
+    }
+
+    /// Whether the endpoint is a name that no longer resolves to the address
+    /// `tunnel` sends to. A lookup that fails says nothing either way.
+    async fn endpoint_moved(&self, tunnel: &WgTunnel, deadline: tokio::time::Instant) -> bool {
+        let host = self.spec.endpoint_host.trim();
+        if host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok()
+        {
+            return false;
+        }
+        match self.resolve_endpoint(deadline).await {
+            Ok(endpoints) => !endpoints.contains(&tunnel.endpoint),
+            Err(_) => false,
+        }
+    }
+
+    /// Drop `stale` if it is still the current tunnel, and build a new one
+    /// by `deadline`. With no `stale`, build one only if there is none.
+    async fn rebuild(
+        &self,
+        stale: Option<&Arc<WgTunnel>>,
         deadline: tokio::time::Instant,
     ) -> Result<Arc<WgTunnel>, TunnelError> {
         let mut guard = self.tunnel.lock().await;
@@ -578,9 +671,10 @@ impl WireGuardTunnelProvider {
             return Err(TunnelError::Engine("tunnel provider stopped".into()));
         }
         if let Some(current) = guard.as_ref()
-            && !Arc::ptr_eq(current, stale)
+            && stale.is_none_or(|stale| !Arc::ptr_eq(current, stale))
+            && current.health() != Health::Dead
         {
-            // Another dial already rebuilt it; use theirs.
+            // Another caller already built one; use theirs.
             return Ok(Arc::clone(current));
         }
         *guard = None;
@@ -774,6 +868,8 @@ impl WireGuardTunnelProvider {
             stack,
             pump,
             engine: status,
+            renewing: tokio::sync::Mutex::new(()),
+            endpoint,
             shutdown,
             handshake_at,
             carrier,
@@ -946,10 +1042,16 @@ impl WireGuardTunnelProvider {
         })?;
 
         // One deadline covers the whole dial: resolution, every address, and
-        // the rebuild and second attempt when there is one. A tunnel whose
-        // peer shook hands moments ago is provably up, so a silence on it is
-        // the destination's and is never retried; any other tunnel keeps
-        // half the budget back for a rebuild and a second attempt.
+        // the new handshake and second attempt when there is one. A tunnel
+        // whose peer shook hands moments ago is provably up, so it gets the
+        // whole budget; any other tunnel keeps half of it back for a new
+        // handshake and a second attempt.
+        //
+        // A silence costs the tunnel nothing unless the tunnel itself went
+        // quiet: when the peer sent anything at all during the attempt, the
+        // silence is the destination's. Otherwise the session may be gone at
+        // the far end, and a new handshake on the same stack brings it back;
+        // no socket on the tunnel notices.
         let deadline = self.request_deadline();
         let recently_shaken =
             matches!(tunnel.last_handshake_age(), Some(age) if age < RECENT_HANDSHAKE);
@@ -958,20 +1060,24 @@ impl WireGuardTunnelProvider {
         } else {
             tokio::time::Instant::now() + self.spec.request_timeout / 2
         };
+        let heard = tunnel.engine.heard();
         let outcome = match self
             .dial_on(&tunnel, host, port, first_deadline, buffers)
             .await
         {
             Ok(stream) => Ok(stream),
             Err(DialFailure::Destination(error)) => Err(error),
+            Err(DialFailure::Tunnel(first)) if tunnel.engine.heard() != heard => Err(first),
+            // The whole budget is spent. gotatun handshakes again on its own
+            // when what it sent goes unanswered for long enough.
             Err(DialFailure::Tunnel(first)) if recently_shaken => Err(first),
             Err(DialFailure::Tunnel(first)) => {
                 tracing::debug!(
                     proxy_config_id = self.spec.proxy_config_id.as_str(),
                     error = %first,
-                    "the WireGuard tunnel answered nothing; bringing it up again once"
+                    "the WireGuard tunnel carried nothing back; handshaking again once"
                 );
-                match self.replace_tunnel(&tunnel, deadline).await {
+                match self.recover(&tunnel, deadline).await {
                     Ok(tunnel) => self
                         .dial_on(&tunnel, host, port, deadline, buffers)
                         .await
