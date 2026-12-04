@@ -164,6 +164,33 @@ impl WgTcpStream {
         }
     }
 
+    /// Watch this connection for a far end that has gone, or stop watching.
+    ///
+    /// Off unless called. When on, a connection that has been silent for 10
+    /// seconds is probed, and probed again every 10 seconds while it stays
+    /// silent. A far end that answers keeps the connection open however long
+    /// it carries nothing. One that has not been heard from for 40 seconds
+    /// ends the connection: a pending read fails with
+    /// [`io::ErrorKind::ConnectionReset`] and a write with
+    /// [`io::ErrorKind::BrokenPipe`]. Up to three probes go unanswered
+    /// before that, so a lost probe or answer alone never ends a healthy
+    /// connection.
+    ///
+    /// `false` turns both the probes and the 40 second bound off again.
+    pub fn set_keepalive(&self, enabled: bool) {
+        let (interval, timeout) = if enabled {
+            (Some(KEEPALIVE_INTERVAL), Some(KEEPALIVE_TIMEOUT))
+        } else {
+            (None, None)
+        };
+        let handle = self.handle;
+        self.shared.with_stack(|stack| {
+            let socket = stack.sockets_mut().get_mut::<tcp::Socket>(handle);
+            socket.set_keep_alive(interval.map(smoltcp_duration));
+            socket.set_timeout(timeout.map(smoltcp_duration));
+        });
+    }
+
     /// Reset this connection and free its socket now, consuming the stream.
     ///
     /// The far side is sent a reset (RST), not a FIN, and the socket leaves
@@ -827,6 +854,19 @@ impl Drop for WgTcpListener {
 /// has gone, and its socket listens again. Without this a half-open socket
 /// is never given back, and a pool of them leaves the listener deaf.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a watched connection may be silent before it is probed, and how
+/// often it is probed while it stays silent ([`WgTcpStream::set_keepalive`]).
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long after the far end was last heard a watched connection ends.
+/// Counted from the last packet received, so the probes' answers keep a
+/// healthy connection inside it.
+pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(40);
+
+fn smoltcp_duration(duration: Duration) -> smoltcp::time::Duration {
+    smoltcp::time::Duration::from_micros(duration.as_micros() as u64)
+}
 
 fn stopped() -> TunnelError {
     TunnelError::Engine("the tunnel has stopped".to_string())
