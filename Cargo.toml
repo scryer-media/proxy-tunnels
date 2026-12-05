@@ -15,7 +15,7 @@ default = []
 # `scryer-plugins` and `scryer-infrastructure-acquisition` that prove their
 # egress really travels through a tunnel. Never enabled in a product build.
 test-support = []
-http3 = ["dep:bytes", "dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls", "dep:webpki-roots"]
+http3 = ["dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
 # The whole reason this crate exists: russh (and only russh) may depend on the
@@ -70,10 +70,13 @@ async-trait = "0.1"
 thiserror = "2.0"
 tracing = "0.1"
 socket2 = { version = "0.6", features = ["all"] }
+# russh hands channel data over as `Bytes`; a remote command's output queue
+# passes those buffers on without copying them. Already in the tree through
+# russh.
+bytes = "1"
 
 # Optional HTTP/3 CONNECT transport. Keep the existing AWS-LC backend;
 # Quinn's default features would otherwise introduce ring.
-bytes = { version = "1", optional = true }
 http = { version = "1", optional = true }
 h3 = { version = "0.0.8", path = "vendor/h3", optional = true }
 h3-quinn = { version = "0.0.10", path = "vendor/h3-quinn", optional = true }

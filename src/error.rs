@@ -103,6 +103,48 @@ pub enum TunnelError {
     /// The engine itself could not start (no runtime, no loopback socket).
     #[error("tunnel engine unavailable: {0}")]
     Engine(String),
+
+    /// The SSH server answered and declined to run a command: it refused
+    /// the session channel or the `exec` request.
+    #[error("the SSH server at {host}:{port} refused to run the command: {detail}")]
+    ExecRefused {
+        host: String,
+        port: u16,
+        detail: String,
+    },
+
+    /// The SSH server answered and declined a remote port forward, which is
+    /// what a server with `AllowTcpForwarding` set to `no` or `local` does.
+    #[error("the SSH server at {host}:{port} refused a remote port forward: {detail}")]
+    ForwardRefused {
+        host: String,
+        port: u16,
+        detail: String,
+    },
+
+    /// A command's channel closed, by the server or by
+    /// [`RemoteCommand::terminate`](crate::RemoteCommand::terminate), before
+    /// the command reported how it exited or before its output was complete.
+    #[error("the command's channel to the SSH server at {host}:{port} closed before it finished")]
+    ChannelClosed { host: String, port: u16 },
+
+    /// The SSH connection ended, or stopped answering, while a command or a
+    /// remote forward was being set up or was in use.
+    #[error("the SSH connection to {host}:{port} was lost: {detail}")]
+    ConnectionLost {
+        host: String,
+        port: u16,
+        detail: String,
+    },
+
+    /// A remote command exited with a non-zero status.
+    #[error("the remote command exited with status {code}")]
+    RemoteExitStatus { code: u32 },
+
+    /// A remote command was ended by a signal. `signal` is the SSH signal
+    /// name without the `SIG` prefix, such as `TERM` or `KILL`.
+    #[error("the remote command was ended by signal {signal}")]
+    RemoteExitSignal { signal: String, core_dumped: bool },
 }
 
 /// Signalled each time the full tunnel frees a socket slot.
