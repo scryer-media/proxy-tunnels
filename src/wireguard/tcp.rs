@@ -25,6 +25,7 @@ use crate::error::TunnelError;
 use crate::wireguard::stack::{
     MAX_LISTEN_BACKLOG, StackInner, StackShared, TcpBuffers, is_stand_in,
 };
+use crate::wireguard::wakes::StreamWake;
 
 /// A TCP connection to something on the far side of the tunnel.
 pub struct WgTcpStream {
@@ -40,6 +41,9 @@ pub struct WgTcpStream {
     /// Set by [`Self::abort`], which has freed the socket already, so the
     /// drop that follows does nothing.
     released: bool,
+    /// The wakers this stream's socket holds, one for each direction.
+    recv_wake: StreamWake,
+    send_wake: StreamWake,
 }
 
 /// A handle that resets one [`WgTcpStream`]'s connection, made by
@@ -290,6 +294,8 @@ impl WgTcpStream {
 
         match established {
             Ok(true) => Ok(WgTcpStream {
+                recv_wake: StreamWake::new(shared.wakes()),
+                send_wake: StreamWake::new(shared.wakes()),
                 shared,
                 handle,
                 peer: remote,
@@ -325,6 +331,8 @@ impl WgTcpStream {
         peer: SocketAddr,
     ) -> Self {
         Self {
+            recv_wake: StreamWake::new(shared.wakes()),
+            send_wake: StreamWake::new(shared.wakes()),
             shared,
             handle,
             peer,
@@ -475,7 +483,8 @@ impl AsyncRead for WgTcpStream {
         let handle = this.handle;
         let fin_seen = &mut this.fin_seen;
         let shared = &this.shared;
-        let read = shared.peek_stack(|stack| {
+        let recv_wake = &this.recv_wake;
+        let Some(read) = shared.try_peek_stack(context, |stack| {
             let bounded = stack.tcp_memory_bounded();
             let socket = stack.sockets_mut().get_mut::<tcp::Socket>(handle);
             // Only these states follow a FIN from the far side. smoltcp
@@ -492,7 +501,7 @@ impl AsyncRead for WgTcpStream {
             let narrow = window_was_narrow(socket.recv_capacity(), socket.recv_queue());
             match socket.recv_slice(buffer.initialize_unfilled()) {
                 Ok(0) => {
-                    socket.register_recv_waker(context.waker());
+                    socket.register_recv_waker(recv_wake.aim(context.waker()));
                     Poll::Pending
                 }
                 // Under a memory bound the window is as wide as the pages the
@@ -528,7 +537,9 @@ impl AsyncRead for WgTcpStream {
                     )
                 })),
             }
-        });
+        }) else {
+            return Poll::Pending;
+        };
 
         match read {
             Poll::Ready(Ok((read, narrow))) => {
@@ -569,7 +580,8 @@ impl AsyncWrite for WgTcpStream {
                 )
             }));
         }
-        let written = this.shared.peek_stack(|stack| {
+        let send_wake = &this.send_wake;
+        let Some(written) = this.shared.try_peek_stack(context, |stack| {
             let socket = stack.sockets_mut().get_mut::<tcp::Socket>(handle);
             if !socket.may_send() {
                 if is_stand_in(socket) {
@@ -582,7 +594,7 @@ impl AsyncWrite for WgTcpStream {
             }
             match socket.send_slice(data) {
                 Ok(0) => {
-                    socket.register_send_waker(context.waker());
+                    socket.register_send_waker(send_wake.aim(context.waker()));
                     Poll::Pending
                 }
                 Ok(written) => Poll::Ready(Ok(written)),
@@ -591,7 +603,9 @@ impl AsyncWrite for WgTcpStream {
                     "the far side closed this tunnel connection",
                 ))),
             }
-        });
+        }) else {
+            return Poll::Pending;
+        };
         if matches!(written, Poll::Ready(Ok(_))) {
             // The bytes are in the send buffer; only a poll turns them into
             // segments on the wire.
@@ -620,7 +634,7 @@ impl AsyncWrite for WgTcpStream {
                     "the tunnel connection closed before everything was sent",
                 )));
             }
-            socket.register_send_waker(context.waker());
+            socket.register_send_waker(this.send_wake.aim(context.waker()));
             Poll::Pending
         })
     }

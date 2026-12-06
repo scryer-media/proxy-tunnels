@@ -174,6 +174,12 @@ pub struct SshServerOptions {
     /// forward each connection back as a `forwarded-tcpip` channel. When
     /// false they are refused, as `AllowTcpForwarding local` does.
     pub allow_remote_forwarding: bool,
+    /// When true (the default), a command whose channel closes, or whose
+    /// connection goes, while it runs is killed. When false the double does
+    /// what sshd does without a pty: it closes the command's stdin, stdout
+    /// and stderr and sends it no signal, so the process runs on until it
+    /// ends by itself. Its outcome is recorded when it does.
+    pub close_kills_command: bool,
 }
 
 impl Default for SshServerOptions {
@@ -188,6 +194,7 @@ impl Default for SshServerOptions {
             kex_algorithms: None,
             allow_exec: false,
             allow_remote_forwarding: false,
+            close_kills_command: true,
         }
     }
 }
@@ -487,7 +494,8 @@ fn sig_name(signal: &Sig) -> String {
 /// Run one `exec` command line with `/bin/sh -c`, as sshd does, wired to the
 /// channel: channel data to stdin, stdout to channel data, stderr to
 /// extended data 1, then the exit report, EOF and close. A channel that
-/// closes first kills the process.
+/// closes first kills the process, unless `close_kills` is false: then the
+/// process loses its stdin, stdout and stderr and runs on, as under sshd.
 #[cfg(unix)]
 async fn run_command(
     channel: Channel<Msg>,
@@ -495,6 +503,7 @@ async fn run_command(
     handle: server::Handle,
     pids: Arc<Mutex<std::collections::HashMap<ChannelId, u32>>>,
     log: Arc<RemoteLog>,
+    close_kills: bool,
 ) {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
@@ -559,11 +568,28 @@ async fn run_command(
     let status = tokio::select! {
         status = child.wait() => status,
         () = &mut feed => {
-            let _ = child.kill().await;
-            pids.lock().expect("pids").remove(&id);
             copy_stdout.abort();
             copy_stderr.abort();
-            finish(CommandOutcome::KilledOnClose);
+            if close_kills {
+                let _ = child.kill().await;
+                pids.lock().expect("pids").remove(&id);
+                finish(CommandOutcome::KilledOnClose);
+                return;
+            }
+            // sshd closes its ends of the pipes and sends no signal: the
+            // process sees end-of-file on stdin and a broken stdout, and
+            // runs on until it ends by itself.
+            let status = child.wait().await;
+            pids.lock().expect("pids").remove(&id);
+            let outcome = match status {
+                Ok(status) => match (status.code(), status.signal()) {
+                    (Some(code), _) => CommandOutcome::Exited(code),
+                    (None, Some(signal)) => CommandOutcome::Signalled(signal),
+                    (None, None) => CommandOutcome::SpawnFailed,
+                },
+                Err(_) => CommandOutcome::SpawnFailed,
+            };
+            finish(outcome);
             return;
         }
     };
@@ -708,6 +734,7 @@ impl server::Handler for DoubleHandler {
                 session.handle(),
                 Arc::clone(&self.pids),
                 Arc::clone(&self.remote),
+                self.options.close_kills_command,
             ));
             return Ok(());
         }

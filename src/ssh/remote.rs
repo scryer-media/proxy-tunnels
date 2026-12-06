@@ -213,9 +213,13 @@ impl Drop for CloseOnDrop {
 /// closed channel or a lost connection fails with an [`io::Error`] whose
 /// inner error is the [`TunnelError`] (see [`tunnel_error_of`]).
 ///
-/// Dropping the command closes its channel, which ends the remote process
-/// the way a closed terminal does. Keep it until the command is done, even
-/// after taking its streams.
+/// Dropping the command closes its channel. That does not by itself end
+/// the remote process: no terminal is requested, so the server sends it no
+/// signal, and a process that neither reads its input nor writes its output
+/// runs on. A caller that needs the process gone ends it itself (see
+/// [`RemoteCommand::terminate`], or have the command exit when its standard
+/// input ends). Keep the command until it is done, even after taking its
+/// streams.
 pub struct RemoteCommand {
     /// Write to the command's standard input. Shut it down (or drop it) to
     /// send end-of-file.
@@ -307,8 +311,9 @@ impl RemoteCommand {
     }
 
     /// Ask the server to end the command: send `TERM`, then close the
-    /// channel. A server without signal support still ends a command whose
-    /// channel closes, as it would for a closed terminal.
+    /// channel. A server that ignores the signal request leaves the command
+    /// running after the close unless the command itself exits when its
+    /// input or output ends.
     ///
     /// Once the channel is closed nothing more arrives on it: [`wait`]
     /// reports the exit only if it came before the close, and
@@ -1142,6 +1147,27 @@ mod session_tests {
             Ok(RemoteExit::Status(0))
         );
         assert_eq!(server.connections(), 2);
+    }
+
+    /// sshd without a pty sends no signal when a channel goes: the program
+    /// sees end-of-file on stdin and runs on. Here it waits for that
+    /// end-of-file and then exits with its own status.
+    #[tokio::test]
+    async fn without_close_kills_a_lost_connection_only_closes_stdin() {
+        let (server, provider) = start(SshServerOptions {
+            close_kills_command: false,
+            ..exec_options()
+        })
+        .await;
+        let argv = ["sh", "-c", "echo ready; cat >/dev/null; exit 7"];
+        let mut command = bounded("exec", provider.exec(&argv)).await.expect("exec");
+        let (line, _stdout) = first_line(command.stdout.take().expect("stdout")).await;
+        assert_eq!(line, "ready\n");
+
+        server.drop_connections();
+
+        let finished = finished(&server, &posix_command_line(&argv).unwrap()).await;
+        assert_eq!(finished.outcome, CommandOutcome::Exited(7));
     }
 
     #[tokio::test]

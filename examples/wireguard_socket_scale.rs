@@ -14,7 +14,10 @@
 //!     idle|trickle|upload N MIB RUNS
 //! ```
 //!
-//! `upload` is a bulk upload with `N - 1` idle connections. With `PROFILE=<file>` set, the first run is sampled by `sample` for
+//! `upload` is a bulk upload with `N - 1` idle connections. `BULK=<n>` runs
+//! `n` bulk connections at once instead of one, sharing `MIB` evenly, beside
+//! the `N - 1` others: a set of busy connections among many quiet ones. With
+//! `PROFILE=<file>` set, the first run is sampled by `sample` for
 //! `PROFILE_SECONDS` (default 5) while the bulk transfer runs.
 use std::{
     io::{BufRead, Write},
@@ -290,7 +293,17 @@ async fn one_run(
         }
     }
 
-    let mut stream = provider.dial(&host, destination.port()).await?;
+    // `BULK` (default 1) bulk connections share the bytes evenly and run at
+    // once, as a set of busy connections beside the background ones.
+    let bulk: u64 = std::env::var("BULK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let bytes = bytes / bulk;
+    let mut streams = Vec::new();
+    for _ in 0..bulk {
+        streams.push(provider.dial(&host, destination.port()).await?);
+    }
     let profiler = match std::env::var("PROFILE") {
         Ok(path) if first => {
             let seconds = std::env::var("PROFILE_SECONDS").unwrap_or_else(|_| "5".to_string());
@@ -310,29 +323,54 @@ async fn one_run(
     };
     let before = Usage::now();
     let started = Instant::now();
-    if upload {
-        stream.write_all(&header(b'U', bytes)).await?;
-        let buffer = vec![0u8; CHUNK];
-        let mut left = bytes;
-        while left > 0 {
-            let take = left.min(CHUNK as u64) as usize;
-            stream.write_all(&buffer[..take]).await?;
-            left -= take as u64;
-        }
-        stream.flush().await?;
-        let mut ack = [0u8; 1];
-        stream.read_exact(&mut ack).await?;
-    } else {
-        stream.write_all(&header(b'D', bytes)).await?;
-        let mut buffer = vec![0u8; CHUNK];
-        let mut got = 0u64;
-        while got < bytes {
-            let read = stream.read(&mut buffer).await?;
-            if read == 0 {
-                return Err(format!("stream ended after {got} of {bytes} bytes").into());
+    let mut transfers = tokio::task::JoinSet::new();
+    for mut stream in streams {
+        transfers.spawn(async move {
+            if upload {
+                stream
+                    .write_all(&header(b'U', bytes))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let buffer = vec![0u8; CHUNK];
+                let mut left = bytes;
+                while left > 0 {
+                    let take = left.min(CHUNK as u64) as usize;
+                    stream
+                        .write_all(&buffer[..take])
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    left -= take as u64;
+                }
+                stream.flush().await.map_err(|error| error.to_string())?;
+                let mut ack = [0u8; 1];
+                stream
+                    .read_exact(&mut ack)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            } else {
+                stream
+                    .write_all(&header(b'D', bytes))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut buffer = vec![0u8; CHUNK];
+                let mut got = 0u64;
+                while got < bytes {
+                    let read = stream
+                        .read(&mut buffer)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if read == 0 {
+                        return Err(format!("stream ended after {got} of {bytes} bytes"));
+                    }
+                    got += read as u64;
+                }
             }
-            got += read as u64;
-        }
+            Ok::<_, String>(stream)
+        });
+    }
+    let mut finished = Vec::new();
+    while let Some(done) = transfers.join_next().await {
+        finished.push(done??);
     }
     let seconds = started.elapsed().as_secs_f64();
     let after = Usage::now();
@@ -341,7 +379,7 @@ async fn one_run(
     }
     let _ = stop.send(true);
     while readers.join_next().await.is_some() {}
-    drop(stream);
+    drop(finished);
     drop(background);
     Ok((seconds, before, after))
 }

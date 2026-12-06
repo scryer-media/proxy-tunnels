@@ -65,6 +65,7 @@ mod stack;
 mod tcp;
 mod transport;
 mod udp;
+mod wakes;
 mod worker;
 
 #[cfg(test)]
