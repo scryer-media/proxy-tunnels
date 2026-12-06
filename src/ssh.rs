@@ -414,8 +414,13 @@ impl SshTunnelProvider {
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(TunnelError::Engine("tunnel provider stopped".into()));
         }
+        // A session whose connection already ended is replaced here rather
+        // than handed to a request that would only find that out.
         if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+            *guard = None;
         }
         let handle = Arc::new(self.connect().await?);
         *guard = Some(Arc::clone(&handle));
@@ -1607,6 +1612,60 @@ mod tests {
         assert!(response.ends_with("still here"), "{response}");
         assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
         assert_eq!(server.connections(), 1);
+    }
+
+    /// A cached session whose connection has ended is replaced before it is
+    /// handed out, so no request is spent finding out that it is gone.
+    #[tokio::test]
+    async fn a_session_whose_connection_ended_is_replaced_before_it_is_used() {
+        let server = SshServerDouble::start(SshServerOptions::default()).await;
+        let origin = TunnelledOrigin::start("again").await;
+        let provider = SshTunnelProvider::new(
+            crate::test_support::spec_for("proxy-hung-up", &server.host(), server.port()),
+            Arc::new(NoopTunnelObserver),
+        );
+        let mut stream = provider
+            .dial("127.0.0.1", origin.addr().port())
+            .await
+            .expect("first dial");
+        let response = http_get_through(&mut stream, &origin.addr().to_string()).await;
+        assert!(response.ends_with("again"), "{response}");
+        drop(stream);
+
+        let first = provider
+            .session
+            .lock()
+            .await
+            .clone()
+            .expect("a cached session");
+        let mut alive = first.alive.clone();
+        server.drop_connections();
+        // Resolves only once russh has dropped the handler, which is after
+        // its session task ended.
+        assert!(alive.changed().await.is_err());
+        assert!(!first.is_alive());
+
+        // Taking the session connects a new one; nothing is tried on the
+        // dead one first.
+        provider.prepare().await.expect("a new session");
+        assert_eq!(server.accepted_auth().len(), 2);
+        let second = provider
+            .session
+            .lock()
+            .await
+            .clone()
+            .expect("a cached session");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.is_alive());
+
+        let mut stream = provider
+            .dial("127.0.0.1", origin.addr().port())
+            .await
+            .expect("dial after the hang-up");
+        let response = http_get_through(&mut stream, &origin.addr().to_string()).await;
+        assert!(response.ends_with("again"), "{response}");
+        assert_eq!(server.accepted_auth().len(), 2);
+        assert_eq!(server.forwarded_targets().len(), 2);
     }
 
     #[tokio::test]
