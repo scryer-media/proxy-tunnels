@@ -70,6 +70,15 @@ struct SshSession {
     alive: watch::Receiver<()>,
 }
 
+impl SshSession {
+    /// False once russh's session task has ended: the task closes the
+    /// handle's request queue as soon as its loop ends, before it drops the
+    /// handler that wakes [`SshSession::alive`].
+    fn is_alive(&self) -> bool {
+        !self.handle.is_closed()
+    }
+}
+
 /// How often to prod an idle session, and how many unanswered prods before it
 /// is considered dead. Thirty seconds is below every NAT idle timeout worth
 /// worrying about, and three misses is a minute and a half of silence.
@@ -436,7 +445,7 @@ impl SshTunnelProvider {
 
     async fn open_channel(
         &self,
-        session: &client::Handle<SshClientHandler>,
+        session: &SshSession,
         host: &str,
         port: u16,
     ) -> Result<Box<dyn TunnelStream>, ChannelFailure> {
@@ -447,7 +456,9 @@ impl SshTunnelProvider {
             // The originator fields are advisory; the server logs them. There
             // is no meaningful local address for a stream that starts inside
             // our own process.
-            session.channel_open_direct_tcpip(host.to_string(), port as u32, "127.0.0.1", 0),
+            session
+                .handle
+                .channel_open_direct_tcpip(host.to_string(), port as u32, "127.0.0.1", 0),
         )
         .await;
         match opened {
@@ -465,6 +476,14 @@ impl SshTunnelProvider {
                 host: host.to_string(),
                 port,
                 detail: error.to_string(),
+            })),
+            // An sshd answers only once its own connect to the destination
+            // finishes, so a wait that runs out on a live session is the
+            // destination's silence, not the session's.
+            Err(_) if session.is_alive() => Err(ChannelFailure::Destination(TunnelError::Dial {
+                host: host.to_string(),
+                port,
+                detail: "the destination did not answer in time".to_string(),
             })),
             Err(_) => Err(ChannelFailure::Session(TunnelError::Dial {
                 host: host.to_string(),
@@ -566,6 +585,12 @@ impl SshTunnelProvider {
             Ok(Err(error)) => {
                 return Err(ChannelFailure::Session(
                     endpoint.connection_lost(error.to_string()),
+                ));
+            }
+            // A live session that stays silent is not cured by a new one.
+            Err(_) if session.is_alive() => {
+                return Err(ChannelFailure::Destination(
+                    endpoint.connection_lost("the server did not open a channel in time"),
                 ));
             }
             Err(_) => {
@@ -673,6 +698,12 @@ impl SshTunnelProvider {
                     endpoint.connection_lost(error.to_string()),
                 ));
             }
+            // A live session that stays silent is not cured by a new one.
+            Err(_) if session.is_alive() => {
+                return Err(ChannelFailure::Destination(endpoint.connection_lost(
+                    "the server did not answer the tcpip-forward request in time",
+                )));
+            }
             Err(_) => {
                 return Err(ChannelFailure::Session(endpoint.connection_lost(
                     "the server did not answer the tcpip-forward request in time",
@@ -727,10 +758,8 @@ impl TunnelProvider for SshTunnelProvider {
     }
 
     async fn dial(&self, host: &str, port: u16) -> Result<Box<dyn TunnelStream>, TunnelError> {
-        self.on_session(
-            |session| async move { self.open_channel(&session.handle, host, port).await },
-        )
-        .await
+        self.on_session(|session| async move { self.open_channel(&session, host, port).await })
+            .await
     }
 
     fn describe(&self) -> String {
@@ -1525,6 +1554,59 @@ mod tests {
         let response = http_get_through(&mut stream, &origin.addr().to_string()).await;
         assert!(response.ends_with("still here"), "{response}");
         assert_eq!(server.forwarded_targets().len(), 2);
+    }
+
+    /// A destination that never answers costs its dial, not the session:
+    /// the server's channel open is still pending when the request timeout
+    /// runs out, the session is alive, so the dial fails without a second
+    /// connection and the next dial uses the same session.
+    ///
+    /// The double is reached in memory and the clock is paused, so the
+    /// request timeout is the only timer that can end the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_destination_does_not_take_the_session_down() {
+        let silent = ("192.0.2.1".to_string(), 9);
+        let server = SshServerDouble::start(SshServerOptions {
+            withhold_channel_open: Some(silent.clone()),
+            ..SshServerOptions::default()
+        })
+        .await;
+        let origin = TunnelledOrigin::start("still here").await;
+        let provider = SshTunnelProvider::new(
+            crate::test_support::spec_for("proxy-silent", "seedbox.test", 22),
+            Arc::new(NoopTunnelObserver),
+        )
+        .with_transport(server.in_memory_transport());
+
+        let error = provider
+            .dial(&silent.0, silent.1)
+            .await
+            .err()
+            .expect("a silent destination must not dial");
+        assert!(
+            matches!(error, TunnelError::Dial { .. }),
+            "expected a dial failure, got {error}"
+        );
+        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        assert_eq!(server.forwarded_targets(), vec![silent.clone()]);
+        assert!(
+            error
+                .to_string()
+                .contains("the destination did not answer in time"),
+            "{error}"
+        );
+
+        // The double reaches the origin over real TCP, so the rest runs on
+        // the real clock.
+        tokio::time::resume();
+        let mut stream = provider
+            .dial("127.0.0.1", origin.addr().port())
+            .await
+            .expect("second dial");
+        let response = http_get_through(&mut stream, &origin.addr().to_string()).await;
+        assert!(response.ends_with("still here"), "{response}");
+        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        assert_eq!(server.connections(), 1);
     }
 
     #[tokio::test]
