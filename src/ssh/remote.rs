@@ -1149,6 +1149,27 @@ mod session_tests {
         assert_eq!(server.connections(), 2);
     }
 
+    /// sshd without a pty sends no signal when a channel goes: the program
+    /// sees end-of-file on stdin and runs on. Here it waits for that
+    /// end-of-file and then exits with its own status.
+    #[tokio::test]
+    async fn without_close_kills_a_lost_connection_only_closes_stdin() {
+        let (server, provider) = start(SshServerOptions {
+            close_kills_command: false,
+            ..exec_options()
+        })
+        .await;
+        let argv = ["sh", "-c", "echo ready; cat >/dev/null; exit 7"];
+        let mut command = bounded("exec", provider.exec(&argv)).await.expect("exec");
+        let (line, _stdout) = first_line(command.stdout.take().expect("stdout")).await;
+        assert_eq!(line, "ready\n");
+
+        server.drop_connections();
+
+        let finished = finished(&server, &posix_command_line(&argv).unwrap()).await;
+        assert_eq!(finished.outcome, CommandOutcome::Exited(7));
+    }
+
     #[tokio::test]
     async fn a_server_that_refuses_exec_gives_exec_refused() {
         let (server, provider) = start(SshServerOptions::default()).await;
