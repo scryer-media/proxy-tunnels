@@ -58,8 +58,14 @@ russh = { git = "https://github.com/scryer-media/russh.git", tag = "v0.66.0-scry
 # families, and the TCP/UDP/DNS sockets. `async` is what makes the Tokio
 # wrappers real futures — smoltcp registers our task wakers on its sockets and
 # wakes them from the stack pump, so nothing in this crate spins.
+#
+# smoltcp comes from Scryer's fork of 0.14.0, which adds three features, all
+# on: `socket-tcp-paged` (a TCP socket buffer holds pages only for the octets
+# in it), `iface-egress-skip` (egress passes over TCP and UDP sockets with
+# nothing due) and `iface-tcp-lookup` (TCP ingress finds a connection's socket
+# by its four-tuple instead of scanning every socket).
 gotatun = { version = "0.10.3", default-features = false, features = ["aws-lc-rs", "device"] }
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-udp", "socket-dns", "assembler-max-segment-count-32"] }
+smoltcp = { git = "https://github.com/scryer-media/smoltcp.git", tag = "v0.14.0-scryer.1", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-tcp-paged", "socket-udp", "socket-dns", "assembler-max-segment-count-32", "iface-egress-skip", "iface-tcp-lookup"] }
 # gotatun's `Peer::allowed_ips` is `Vec<ipnetwork::IpNetwork>` and gotatun does
 # not re-export the crate, so a peer cannot be built without naming it. Pinned
 # to the version gotatun already resolves, so no second copy enters the tree.
@@ -93,4 +99,8 @@ required-features = ["http3"]
 
 [[example]]
 name = "wireguard_loopback_bulk"
+required-features = ["test-support"]
+
+[[example]]
+name = "wireguard_socket_scale"
 required-features = ["test-support"]

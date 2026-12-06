@@ -197,6 +197,25 @@ impl WireGuardTestPeer {
         ingress_delay: Duration,
         download_tuning: bool,
     ) -> Self {
+        Self::start_for_downloads_with_sockets(
+            options,
+            tcp_forward,
+            ingress_delay,
+            download_tuning,
+            super::DEFAULT_MAX_SOCKETS,
+        )
+        .await
+    }
+
+    /// As `start_for_downloads`, with the peer's stack holding up to
+    /// `max_sockets` sockets instead of the default.
+    pub async fn start_for_downloads_with_sockets(
+        options: WireGuardTestPeerOptions,
+        tcp_forward: Option<SocketAddr>,
+        ingress_delay: Duration,
+        download_tuning: bool,
+        max_sockets: usize,
+    ) -> Self {
         assert!(tcp_forward.is_none_or(|address| address.ip().is_loopback()));
 
         let shutdown = Arc::new(Notify::new());
@@ -217,7 +236,7 @@ impl WireGuardTestPeer {
                 mtu: DEFAULT_WIREGUARD_MTU,
                 proxy_config_id: "wireguard-test-peer".to_string(),
                 download_tuning,
-                max_sockets: super::DEFAULT_MAX_SOCKETS,
+                max_sockets,
             },
             inbound,
             outbound,

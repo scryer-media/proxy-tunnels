@@ -426,8 +426,9 @@ impl WireGuardTunnelProvider {
     }
 
     /// Opt into 1 MiB TCP buffers in each direction by default and a larger
-    /// UDP receive buffer for concurrent bulk downloads. At the 256-socket
-    /// limit, default-sized TCP buffers alone can consume 512 MiB. Ordinary
+    /// UDP receive buffer for concurrent bulk downloads. A buffer holds pages
+    /// only for the octets in it, but at the 256-socket limit, default-sized
+    /// TCP buffers alone can reach 512 MiB when every one is full. Ordinary
     /// providers retain 64 KiB buffers and the operating system's UDP
     /// defaults. A dial or listener that names its own sizes
     /// ([`Self::dial_with`], [`Self::listen_with`]) holds those instead, on
