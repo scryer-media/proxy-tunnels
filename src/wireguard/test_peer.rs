@@ -237,6 +237,7 @@ impl WireGuardTestPeer {
                 proxy_config_id: "wireguard-test-peer".to_string(),
                 download_tuning,
                 max_sockets,
+                tcp_memory: None,
             },
             inbound,
             outbound,

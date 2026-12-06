@@ -1112,6 +1112,65 @@ async fn large_download_drains_after_receive_backpressure() {
     );
 }
 
+#[tokio::test]
+async fn downloads_stay_inside_the_tcp_memory_bound() {
+    let body: String = (0..40_000)
+        .map(|index| {
+            format!("{index:08}:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n")
+        })
+        .collect();
+    assert!(body.len() > 2 * 1024 * 1024);
+    let peer = WireGuardTestPeer::start_for_downloads(
+        WireGuardTestPeerOptions {
+            body: body.clone(),
+            ..Default::default()
+        },
+        None,
+        Duration::from_millis(10),
+        true,
+    )
+    .await;
+    // One page for each buffer of each socket, and two pages they share.
+    let memory = crate::wireguard::TcpMemory::new(1, 2 * crate::wireguard::TCP_PAGE_BYTES);
+    let provider = Arc::new(
+        WireGuardTunnelProvider::new(
+            peer.client_spec("download-memory-bound"),
+            Arc::new(NoopTunnelObserver),
+        )
+        .with_download_tuning()
+        .with_tcp_memory(memory),
+    );
+    // One download at a time: the bound is one socket's own pages and the
+    // shared ones, and the second download shows the first gave its back.
+    let bound = memory.socket_bytes() + memory.shared_bytes();
+    for _ in 0..2 {
+        let mut stream = provider
+            .dial(&TEST_PEER_ADDRESS.to_string(), peer.http_port())
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut most = 0;
+        let mut chunk = vec![0u8; 8 * 1024];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            most = most.max(provider.tcp_buffer_bytes());
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&chunk[..read]);
+        }
+        let response = String::from_utf8(response).unwrap();
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
+        assert!(most > 0);
+        assert!(most <= bound, "held {most} bytes past the bound of {bound}");
+    }
+    provider.shutdown().await;
+}
+
 /// Every ERROR event a `gotatun` target emits while it is the subscriber.
 #[derive(Clone, Default)]
 struct GotatunErrors(Arc<Mutex<Vec<String>>>);

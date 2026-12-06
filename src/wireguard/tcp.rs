@@ -475,6 +475,7 @@ impl AsyncRead for WgTcpStream {
         let fin_seen = &mut this.fin_seen;
         let shared = &this.shared;
         let read = shared.peek_stack(|stack| {
+            let bounded = stack.tcp_memory_bounded();
             let socket = stack.sockets_mut().get_mut::<tcp::Socket>(handle);
             // Only these states follow a FIN from the far side. smoltcp
             // forgets the FIN when it leaves TIME-WAIT, so remember it here.
@@ -493,7 +494,13 @@ impl AsyncRead for WgTcpStream {
                     socket.register_recv_waker(context.waker());
                     Poll::Pending
                 }
-                Ok(read) => Poll::Ready(Ok((read, narrow))),
+                // Under a memory bound the window is as wide as the pages the
+                // buffer can have, however empty it is, so there the read
+                // wakes the pump whenever the stack has an update to send.
+                Ok(read) => Poll::Ready(Ok((
+                    read,
+                    narrow || (bounded && socket.window_update_due()),
+                ))),
                 // The far side sent its FIN and every byte before it has been
                 // read: the stream is complete.
                 Err(tcp::RecvError::Finished) => {

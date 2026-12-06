@@ -188,6 +188,55 @@ impl TcpBuffers {
     }
 }
 
+/// A bound on the memory a tunnel's TCP socket buffers hold, for a caller
+/// that budgets the tunnel's memory itself.
+///
+/// Each buffer of each socket may always hold `reserved` bytes of pages, so a
+/// socket always makes progress and costs at most [`TcpMemory::socket_bytes`]
+/// on its own. Every page past that comes out of `shared` bytes that all the
+/// tunnel's sockets draw on. With the shared bytes spent, a socket advertises
+/// the window it can still store and takes less from a write, until pages
+/// come back. The buffers of `n` open sockets therefore never hold more than
+/// `n * socket_bytes() + shared_bytes()`.
+///
+/// Without one, a socket's buffers are bounded only by their sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TcpMemory {
+    reserved_pages: usize,
+    shared_pages: usize,
+}
+
+impl TcpMemory {
+    /// `reserved` bytes for each buffer, rounded up to whole pages and at
+    /// least one, and `shared` bytes for them all, rounded down.
+    pub const fn new(reserved: usize, shared: usize) -> Self {
+        let reserved_pages = reserved.div_ceil(TCP_PAGE_BYTES);
+        Self {
+            reserved_pages: if reserved_pages == 0 {
+                1
+            } else {
+                reserved_pages
+            },
+            shared_pages: shared / TCP_PAGE_BYTES,
+        }
+    }
+
+    /// What each buffer of a socket may always hold, in bytes.
+    pub const fn reserved_bytes(&self) -> usize {
+        self.reserved_pages * TCP_PAGE_BYTES
+    }
+
+    /// What one socket's two buffers may always hold, in bytes.
+    pub const fn socket_bytes(&self) -> usize {
+        2 * self.reserved_bytes()
+    }
+
+    /// What all the tunnel's sockets share past their own, in bytes.
+    pub const fn shared_bytes(&self) -> usize {
+        self.shared_pages * TCP_PAGE_BYTES
+    }
+}
+
 const fn clamp_buffer(bytes: usize) -> usize {
     if bytes < MIN_TCP_BUFFER_BYTES {
         MIN_TCP_BUFFER_BYTES
@@ -264,6 +313,8 @@ pub(crate) struct StackConfig {
     pub(crate) download_tuning: bool,
     /// How many sockets may be open at once, already held to its bounds.
     pub(crate) max_sockets: usize,
+    /// The bound on what the TCP socket buffers hold, if the caller set one.
+    pub(crate) tcp_memory: Option<TcpMemory>,
 }
 
 impl StackConfig {
@@ -549,7 +600,7 @@ struct Abortable {
 }
 
 /// The size of one page of a TCP socket buffer.
-const TCP_PAGE_BYTES: usize = 16 * 1024;
+pub const TCP_PAGE_BYTES: usize = 16 * 1024;
 
 /// How many free pages a stack keeps for reuse: 1 MiB at 16 KiB pages, one
 /// download-tuned buffer's worth. Enough that a busy connection's pages cycle
@@ -584,6 +635,8 @@ pub(crate) struct StackInner {
     /// Free pages for this stack's TCP socket buffers, which hold pages only
     /// for the octets in them.
     page_pool: PagePool,
+    /// The pages each buffer may always hold: see [`TcpMemory`].
+    tcp_reserved_pages: usize,
     /// The ports listeners on this stack hold, each for as long as its
     /// listener lives, whether or not a socket is listening on it now.
     listen_ports: HashSet<u16>,
@@ -610,6 +663,12 @@ impl StackInner {
         Instant::from_micros(i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
     }
 
+    /// Whether the TCP buffers of this stack live under a
+    /// [`TcpMemory`] bound.
+    pub(crate) fn tcp_memory_bounded(&self) -> bool {
+        self.tcp_reserved_pages > 0
+    }
+
     pub(crate) fn sockets_mut(&mut self) -> &mut SocketSet<'static> {
         &mut self.sockets
     }
@@ -629,8 +688,16 @@ impl StackInner {
     pub(crate) fn add_tcp_socket(&mut self, buffers: Option<TcpBuffers>) -> SocketHandle {
         let buffers = buffers.unwrap_or(self.tcp_buffers);
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::with_pool(buffers.receive(), &self.page_pool),
-            tcp::SocketBuffer::with_pool(buffers.send(), &self.page_pool),
+            tcp::SocketBuffer::with_reserve(
+                buffers.receive(),
+                &self.page_pool,
+                self.tcp_reserved_pages,
+            ),
+            tcp::SocketBuffer::with_reserve(
+                buffers.send(),
+                &self.page_pool,
+                self.tcp_reserved_pages,
+            ),
         );
         socket.set_nagle_enabled(false);
         self.sockets.add(socket)
@@ -1147,7 +1214,13 @@ impl WgStack {
         let shared = Arc::new(StackShared {
             inner: Mutex::new(StackInner {
                 tcp_buffers: TcpBuffers::default_for(config.download_tuning),
-                page_pool: PagePool::new(TCP_PAGE_BYTES, TCP_FREE_PAGES),
+                page_pool: match config.tcp_memory {
+                    Some(memory) => {
+                        PagePool::with_cap(TCP_PAGE_BYTES, TCP_FREE_PAGES, memory.shared_pages)
+                    }
+                    None => PagePool::new(TCP_PAGE_BYTES, TCP_FREE_PAGES),
+                },
+                tcp_reserved_pages: config.tcp_memory.map_or(0, |memory| memory.reserved_pages),
                 iface,
                 sockets,
                 freed_tokens: HashMap::new(),
@@ -1317,6 +1390,12 @@ impl WgStack {
     /// The link MTU this stack was built with.
     pub fn mtu(&self) -> u16 {
         self.shared.config().mtu
+    }
+
+    /// The bytes of pages this stack's TCP socket buffers hold now.
+    pub fn tcp_buffer_bytes(&self) -> usize {
+        self.shared
+            .peek_stack(|stack| stack.page_pool.pages_held() * TCP_PAGE_BYTES)
     }
 
     /// How many sockets this stack lets be open at once.
@@ -1697,6 +1776,7 @@ mod resource_tests {
             proxy_config_id: "carried-burst-test".into(),
             download_tuning: false,
             max_sockets: DEFAULT_MAX_SOCKETS,
+            tcp_memory: None,
         });
         let socket = stack.bind_transport_udp(PORT).unwrap();
         let mut outbound = Vec::new();
@@ -1734,6 +1814,7 @@ mod resource_tests {
             proxy_config_id: name.into(),
             download_tuning: false,
             max_sockets: DEFAULT_MAX_SOCKETS,
+            tcp_memory: None,
         })
     }
 
@@ -1871,6 +1952,7 @@ mod resource_tests {
                 proxy_config_id: "resource-test".into(),
                 download_tuning: false,
                 max_sockets: DEFAULT_MAX_SOCKETS,
+                tcp_memory: None,
             },
             inbound,
             outbound,
@@ -1953,6 +2035,7 @@ mod resource_tests {
             proxy_config_id: "freed-test".into(),
             download_tuning: false,
             max_sockets: DEFAULT_MAX_SOCKETS,
+            tcp_memory: None,
         })
     }
 
@@ -2164,6 +2247,7 @@ mod resource_tests {
                 proxy_config_id: format!("cap-{address}"),
                 download_tuning: false,
                 max_sockets,
+                tcp_memory: None,
             },
             inbound,
             outbound,
@@ -2208,6 +2292,7 @@ mod resource_tests {
             proxy_config_id: "listen-cap-test".into(),
             download_tuning: false,
             max_sockets,
+            tcp_memory: None,
         })
     }
 
@@ -2443,6 +2528,7 @@ mod link_tests {
             proxy_config_id: "link-test".into(),
             download_tuning: true,
             max_sockets: DEFAULT_MAX_SOCKETS,
+            tcp_memory: None,
         }
     }
 
