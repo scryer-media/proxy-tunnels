@@ -42,13 +42,33 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
+use russh::ChannelMsg;
 use russh::client;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKeyOrCertificate};
+use tokio::sync::watch;
 
 use crate::error::TunnelError;
 use crate::provider::{
     ED25519_ONLY_PRIVATE_KEY_MESSAGE, TunnelObserver, TunnelProvider, TunnelSpec, TunnelStream,
 };
+
+mod remote;
+
+pub use remote::{
+    ForwardedConnection, RemoteCommand, RemoteExit, RemoteForward, RemoteOutput, RemoteSignal,
+    RemoteStdin, tunnel_error_of,
+};
+
+/// One authenticated SSH connection and what its handler shares with the
+/// provider.
+struct SshSession {
+    handle: client::Handle<SshClientHandler>,
+    /// Where the handler sends each inbound `forwarded-tcpip` channel.
+    forwards: Arc<remote::ForwardTable>,
+    /// Reports a change (an error) once the connection's handler is gone,
+    /// which is when russh's session task has ended.
+    alive: watch::Receiver<()>,
+}
 
 /// How often to prod an idle session, and how many unanswered prods before it
 /// is considered dead. Thirty seconds is below every NAT idle timeout worth
@@ -98,7 +118,7 @@ pub struct SshTunnelProvider {
     negotiated_kex: Arc<Mutex<Option<String>>>,
     /// The host-key algorithm the latest handshake or rekey settled on.
     negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
-    session: tokio::sync::Mutex<Option<Arc<client::Handle<SshClientHandler>>>>,
+    session: tokio::sync::Mutex<Option<Arc<SshSession>>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -139,7 +159,7 @@ impl SshTunnelProvider {
     ) -> Result<TunnelHandshake, TunnelError> {
         let endpoint = spec.endpoint_description();
         let provider = SshTunnelProvider::new(spec, observer);
-        let handle = provider.connect().await?;
+        let session = provider.connect().await?;
         let state = provider.host_key.lock().expect("host key state");
         let handshake = TunnelHandshake {
             fingerprint: state.fingerprint.clone().unwrap_or_default(),
@@ -147,11 +167,11 @@ impl SshTunnelProvider {
             endpoint,
         };
         drop(state);
-        drop(handle);
+        drop(session);
         Ok(handshake)
     }
 
-    async fn connect(&self) -> Result<client::Handle<SshClientHandler>, TunnelError> {
+    async fn connect(&self) -> Result<SshSession, TunnelError> {
         if self.spec.private_key_pem.trim().is_empty() {
             return Err(TunnelError::Configuration(
                 "SSH tunnels require an Ed25519 or ssh-mldsa44-ed25519 private key; password authentication is no longer supported".to_string(),
@@ -169,17 +189,18 @@ impl SshTunnelProvider {
         // One deadline covers the dial, the key exchange and authentication,
         // so a server that stalls at any of them releases the session lock
         // when the request timeout runs out.
-        let handle = tokio::time::timeout(self.spec.request_timeout, async {
-            let mut handle = self.establish(&presented).await?;
+        let session = tokio::time::timeout(self.spec.request_timeout, async {
+            let mut session = self.establish(&presented).await?;
 
             // `hash_alg` is only meaningful for RSA keys, which this build
             // does not accept.
             let credential = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None);
-            let detail = match handle
+            let detail = match session
+                .handle
                 .authenticate_publickey(self.spec.username.clone(), credential)
                 .await
             {
-                Ok(result) if result.success() => return Ok(handle),
+                Ok(result) if result.success() => return Ok(session),
                 Ok(_) => "the server rejected the private key".to_string(),
                 Err(error) => error.to_string(),
             };
@@ -257,7 +278,7 @@ impl SshTunnelProvider {
                 .host_key_pinned(&self.spec.proxy_config_id, &fingerprint);
         }
 
-        Ok(handle)
+        Ok(session)
     }
 
     /// Dial and complete the key exchange, offering the host-key types in
@@ -267,7 +288,7 @@ impl SshTunnelProvider {
     async fn establish(
         &self,
         presented: &Arc<Mutex<Option<(String, Algorithm)>>>,
-    ) -> Result<client::Handle<SshClientHandler>, TunnelError> {
+    ) -> Result<SshSession, TunnelError> {
         let learned = self
             .host_key
             .lock()
@@ -282,7 +303,7 @@ impl SshTunnelProvider {
                 .establish_offering(offered.clone(), presented, &presented_algorithm)
                 .await;
             let error = match attempt {
-                Ok(handle) => return Ok(handle),
+                Ok(session) => return Ok(session),
                 Err(error @ TunnelError::HostKeyMismatch { .. }) => error,
                 // Only a mismatch is worth another key exchange; anything
                 // after one leaves the mismatch as the reason.
@@ -313,7 +334,9 @@ impl SshTunnelProvider {
         offered: Vec<Algorithm>,
         presented: &Arc<Mutex<Option<(String, Algorithm)>>>,
         presented_algorithm: &Arc<Mutex<Option<Algorithm>>>,
-    ) -> Result<client::Handle<SshClientHandler>, TunnelError> {
+    ) -> Result<SshSession, TunnelError> {
+        let forwards = Arc::new(remote::ForwardTable::default());
+        let (alive_tx, alive) = watch::channel(());
         let config = Arc::new(client::Config {
             preferred: client_preferred_with(offered),
             keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -330,6 +353,8 @@ impl SshTunnelProvider {
             presented_algorithm: Arc::clone(presented_algorithm),
             negotiated_kex: Arc::clone(&self.negotiated_kex),
             negotiated_host_key: Arc::clone(&self.negotiated_host_key),
+            forwards: Arc::clone(&forwards),
+            _alive: alive_tx,
         };
         let connected = async {
             let endpoint = self
@@ -342,7 +367,11 @@ impl SshTunnelProvider {
         }
         .await;
         match connected {
-            Ok(handle) => Ok(handle),
+            Ok(handle) => Ok(SshSession {
+                handle,
+                forwards,
+                alive,
+            }),
             // A host-key mismatch is raised by our own handler and must
             // keep its identity all the way to the operator.
             Err(error @ TunnelError::HostKeyMismatch { .. }) => Err(error),
@@ -371,7 +400,7 @@ impl SshTunnelProvider {
     /// Reconnection is lazy on purpose: a dead session is replaced by the next
     /// dial that needs it, and nothing retries in a loop, so an unreachable
     /// seedbox costs one connect attempt per request rather than a spin.
-    async fn session(&self) -> Result<Arc<client::Handle<SshClientHandler>>, TunnelError> {
+    async fn session(&self) -> Result<Arc<SshSession>, TunnelError> {
         let mut guard = self.session.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(TunnelError::Engine("tunnel provider stopped".into()));
@@ -387,8 +416,8 @@ impl SshTunnelProvider {
     /// Drop `stale` if it is still the current session, and connect a new one.
     async fn replace_session(
         &self,
-        stale: &Arc<client::Handle<SshClientHandler>>,
-    ) -> Result<Arc<client::Handle<SshClientHandler>>, TunnelError> {
+        stale: &Arc<SshSession>,
+    ) -> Result<Arc<SshSession>, TunnelError> {
         let mut guard = self.session.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(TunnelError::Engine("tunnel provider stopped".into()));
@@ -444,6 +473,223 @@ impl SshTunnelProvider {
             })),
         }
     }
+
+    /// Run `attempt` on the live session. A failure that means the session
+    /// is gone replaces it and tries once more; a failure the server gave
+    /// on purpose is final. This is the one reconnect policy every channel
+    /// kind follows.
+    async fn on_session<T, F, Fut>(&self, attempt: F) -> Result<T, TunnelError>
+    where
+        F: Fn(Arc<SshSession>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ChannelFailure>>,
+    {
+        let session = self.session().await?;
+        match attempt(Arc::clone(&session)).await {
+            Ok(value) => Ok(value),
+            Err(ChannelFailure::Destination(error)) => Err(error),
+            Err(ChannelFailure::Session(first)) => {
+                tracing::debug!(
+                    proxy_config_id = self.spec.proxy_config_id.as_str(),
+                    error = %first,
+                    "SSH session looked dead; reconnecting once"
+                );
+                let session = self.replace_session(&session).await?;
+                match attempt(session).await {
+                    Ok(value) => Ok(value),
+                    Err(ChannelFailure::Destination(error) | ChannelFailure::Session(error)) => {
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    fn remote_endpoint(&self) -> remote::Endpoint {
+        remote::Endpoint {
+            host: self.spec.host.clone(),
+            port: self.spec.port,
+        }
+    }
+
+    /// Run a program on the SSH server, on this provider's session.
+    ///
+    /// `argv` is the program and its arguments. SSH carries only a command
+    /// line, which the server hands to the account's login shell, so each
+    /// argument is single-quoted for a POSIX shell (`'` becomes `'\''`) and
+    /// the line starts with `exec`, so the program replaces the shell and
+    /// receives signals itself. No argument is ever interpreted by the
+    /// shell. The login shell must be POSIX-compatible; `fish` and `csh`
+    /// quote differently.
+    ///
+    /// Output arrives through short queues. A reader that falls behind
+    /// holds back the whole connection, not only its own command, because
+    /// russh stops reading the connection until the reader catches up:
+    /// memory stays bounded, but every channel on this provider waits for
+    /// the slowest reader. Read standard output and standard error from
+    /// separate tasks.
+    ///
+    /// Fails with [`TunnelError::ExecRefused`] when the server declines the
+    /// channel or the command, [`TunnelError::ChannelClosed`] when it closes
+    /// the channel instead of answering, and [`TunnelError::ConnectionLost`]
+    /// when the connection is gone even after one reconnect.
+    pub async fn exec<S: AsRef<str>>(&self, argv: &[S]) -> Result<RemoteCommand, TunnelError> {
+        let command = remote::posix_command_line(argv)?;
+        self.on_session(|session| {
+            let command = command.as_str();
+            async move { self.open_command(&session, command).await }
+        })
+        .await
+    }
+
+    async fn open_command(
+        &self,
+        session: &SshSession,
+        command: &str,
+    ) -> Result<RemoteCommand, ChannelFailure> {
+        self.authorize_host_key()
+            .map_err(ChannelFailure::Destination)?;
+        let endpoint = self.remote_endpoint();
+        let opened = tokio::time::timeout(
+            self.spec.request_timeout,
+            session.handle.channel_open_session(),
+        )
+        .await;
+        let channel = match opened {
+            Ok(Ok(channel)) => channel,
+            Ok(Err(russh::Error::ChannelOpenFailure(reason))) => {
+                return Err(ChannelFailure::Destination(TunnelError::ExecRefused {
+                    host: endpoint.host,
+                    port: endpoint.port,
+                    detail: format!("the server refused a session channel: {reason:?}"),
+                }));
+            }
+            Ok(Err(error)) => {
+                return Err(ChannelFailure::Session(
+                    endpoint.connection_lost(error.to_string()),
+                ));
+            }
+            Err(_) => {
+                return Err(ChannelFailure::Session(
+                    endpoint.connection_lost("the server did not open a channel in time"),
+                ));
+            }
+        };
+        let (mut read, write) = channel.split();
+        let requested = tokio::time::timeout(self.spec.request_timeout, async {
+            write
+                .exec(true, command.as_bytes())
+                .await
+                .map_err(|error| {
+                    ChannelFailure::Session(endpoint.connection_lost(error.to_string()))
+                })?;
+            // Anything the server sends before its answer belongs to the
+            // command and is handed on in order.
+            let mut early = Vec::new();
+            loop {
+                match read.wait().await {
+                    Some(ChannelMsg::Success) => return Ok(early),
+                    Some(ChannelMsg::Failure) => {
+                        return Err(ChannelFailure::Destination(TunnelError::ExecRefused {
+                            host: endpoint.host.clone(),
+                            port: endpoint.port,
+                            detail: "the server refused the exec request".to_string(),
+                        }));
+                    }
+                    Some(ChannelMsg::Close) => {
+                        return Err(ChannelFailure::Destination(TunnelError::ChannelClosed {
+                            host: endpoint.host.clone(),
+                            port: endpoint.port,
+                        }));
+                    }
+                    // The request was sent, so the command may have started:
+                    // final, never retried on a new session, or it could run
+                    // twice.
+                    None => {
+                        return Err(ChannelFailure::Destination(endpoint.connection_lost(
+                            "the connection ended before the server answered the exec request",
+                        )));
+                    }
+                    Some(message) => early.push(message),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            // Final for the same reason: the command may be running.
+            Err(ChannelFailure::Destination(endpoint.connection_lost(
+                "the server did not answer the exec request in time",
+            )))
+        });
+        match requested {
+            Ok(early) => Ok(RemoteCommand::start(read, write, early, endpoint)),
+            Err(failure) => {
+                let _ = write.close().await;
+                Err(failure)
+            }
+        }
+    }
+
+    /// Ask the SSH server to listen on a port of its choosing on its own
+    /// `127.0.0.1`, and forward each connection there back over this
+    /// provider's session (`ssh -R 0:...`).
+    ///
+    /// Fails with [`TunnelError::ForwardRefused`] when the server declines,
+    /// and [`TunnelError::ConnectionLost`] when the connection is gone even
+    /// after one reconnect. A connection that reaches the port before this
+    /// returns is refused, since nobody can know the port yet.
+    pub async fn forward_remote(&self) -> Result<RemoteForward, TunnelError> {
+        self.on_session(|session| async move { self.open_forward(session).await })
+            .await
+    }
+
+    async fn open_forward(
+        &self,
+        session: Arc<SshSession>,
+    ) -> Result<RemoteForward, ChannelFailure> {
+        self.authorize_host_key()
+            .map_err(ChannelFailure::Destination)?;
+        let endpoint = self.remote_endpoint();
+        let refused = |detail: &str| {
+            ChannelFailure::Destination(TunnelError::ForwardRefused {
+                host: endpoint.host.clone(),
+                port: endpoint.port,
+                detail: detail.to_string(),
+            })
+        };
+        let requested = tokio::time::timeout(
+            self.spec.request_timeout,
+            session
+                .handle
+                .tcpip_forward(remote::FORWARD_LISTEN_ADDRESS, 0),
+        )
+        .await;
+        let port = match requested {
+            Ok(Ok(port)) => port,
+            Ok(Err(russh::Error::RequestDenied)) => {
+                return Err(refused("the server denied the tcpip-forward request"));
+            }
+            Ok(Err(error)) => {
+                return Err(ChannelFailure::Session(
+                    endpoint.connection_lost(error.to_string()),
+                ));
+            }
+            Err(_) => {
+                return Err(ChannelFailure::Session(endpoint.connection_lost(
+                    "the server did not answer the tcpip-forward request in time",
+                )));
+            }
+        };
+        let Some(listening) = u16::try_from(port).ok().filter(|port| *port != 0) else {
+            return Err(refused("the server did not report the port it chose"));
+        };
+        let (sender, incoming) = remote::forward_backlog();
+        session
+            .forwards
+            .lock()
+            .expect("forward table")
+            .insert((remote::FORWARD_LISTEN_ADDRESS.to_string(), port), sender);
+        Ok(RemoteForward::new(listening, incoming, session, endpoint))
+    }
 }
 
 /// Whether a failed channel open means "that destination is bad" or "this
@@ -471,34 +717,20 @@ impl TunnelProvider for SshTunnelProvider {
     async fn retire(&self) {
         if let Some(session) = self.session.lock().await.take() {
             let _ = session
+                .handle
                 .disconnect(russh::Disconnect::ByApplication, "profile revoked", "en")
                 .await;
-            if let Ok(handle) = Arc::try_unwrap(session) {
-                let _ = handle.await;
+            if let Ok(session) = Arc::try_unwrap(session) {
+                let _ = session.handle.await;
             }
         }
     }
 
     async fn dial(&self, host: &str, port: u16) -> Result<Box<dyn TunnelStream>, TunnelError> {
-        let session = self.session().await?;
-        match self.open_channel(&session, host, port).await {
-            Ok(stream) => Ok(stream),
-            Err(ChannelFailure::Destination(error)) => Err(error),
-            Err(ChannelFailure::Session(first)) => {
-                tracing::debug!(
-                    proxy_config_id = self.spec.proxy_config_id.as_str(),
-                    error = %first,
-                    "SSH session looked dead; reconnecting once"
-                );
-                let session = self.replace_session(&session).await?;
-                match self.open_channel(&session, host, port).await {
-                    Ok(stream) => Ok(stream),
-                    Err(ChannelFailure::Destination(error) | ChannelFailure::Session(error)) => {
-                        Err(error)
-                    }
-                }
-            }
-        }
+        self.on_session(
+            |session| async move { self.open_channel(&session.handle, host, port).await },
+        )
+        .await
     }
 
     fn describe(&self) -> String {
@@ -506,7 +738,8 @@ impl TunnelProvider for SshTunnelProvider {
     }
 }
 
-/// The russh client handler. Its only job is host-key policy.
+/// The russh client handler: host-key policy, and routing the server's
+/// `forwarded-tcpip` channels to the remote forward that asked for them.
 struct SshClientHandler {
     host: String,
     port: u16,
@@ -525,6 +758,11 @@ struct SshClientHandler {
     negotiated_kex: Arc<Mutex<Option<String>>>,
     /// Where each completed key exchange records the host-key algorithm.
     negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
+    /// This connection's remote forwards, by listening address and port.
+    forwards: Arc<remote::ForwardTable>,
+    /// Never sent on: russh drops the handler when the connection's session
+    /// task ends, and the drop is what wakes [`SshSession::alive`].
+    _alive: watch::Sender<()>,
 }
 
 impl client::Handler for SshClientHandler {
@@ -587,6 +825,29 @@ impl client::Handler for SshClientHandler {
             .negotiated_host_key
             .lock()
             .expect("negotiated host key") = Some(names.key.clone());
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        remote::route_forwarded(
+            &self.forwards,
+            channel,
+            connected_address,
+            connected_port,
+            originator_address,
+            originator_port,
+            reply,
+        )
+        .await;
         Ok(())
     }
 }
@@ -1308,6 +1569,8 @@ mod tests {
             presented_algorithm: Arc::new(Mutex::new(None)),
             negotiated_kex: Arc::new(Mutex::new(None)),
             negotiated_host_key: Arc::new(Mutex::new(None)),
+            forwards: Arc::default(),
+            _alive: watch::channel(()).0,
         };
         let first = public_key_of(crate::test_support::HOST_ED25519_PEM);
         assert!(

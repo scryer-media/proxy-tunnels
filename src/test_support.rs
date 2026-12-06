@@ -26,7 +26,7 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{KeypairData, MlDsa44Ed25519Keypair};
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::{self, Auth, Msg, Session};
-use russh::{Channel, ChannelOpenFailure};
+use russh::{Channel, ChannelId, ChannelOpenFailure, Sig};
 
 /// Host key the double presents. Its fingerprint is
 /// [`HOST_KEY_FINGERPRINT`].
@@ -166,6 +166,14 @@ pub struct SshServerOptions {
     /// name real key exchanges, e.g. `["curve25519-sha256"]` for a server
     /// without the post-quantum hybrid.
     pub kex_algorithms: Option<Vec<&'static str>>,
+    /// When true, `exec` requests run their command line with `/bin/sh -c`
+    /// on this machine (Unix only), the way sshd hands it to a login shell.
+    /// When false, session channels open but every `exec` is refused.
+    pub allow_exec: bool,
+    /// When true, `tcpip-forward` requests listen on `127.0.0.1` here and
+    /// forward each connection back as a `forwarded-tcpip` channel. When
+    /// false they are refused, as `AllowTcpForwarding local` does.
+    pub allow_remote_forwarding: bool,
 }
 
 impl Default for SshServerOptions {
@@ -178,7 +186,58 @@ impl Default for SshServerOptions {
             authorized_key_pem: Some(CLIENT_ED25519_PEM),
             refuse_forwarding: false,
             kex_algorithms: None,
+            allow_exec: false,
+            allow_remote_forwarding: false,
         }
+    }
+}
+
+/// How a command the double ran came to an end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// The process exited with this status.
+    Exited(i32),
+    /// The process was ended by this signal number.
+    Signalled(i32),
+    /// The client closed the channel, or the connection went, while the
+    /// process ran, and the double killed it.
+    KilledOnClose,
+    /// `/bin/sh` could not be started.
+    SpawnFailed,
+}
+
+/// A command the double ran, once it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedCommand {
+    /// The command line exactly as the client sent it.
+    pub command: String,
+    pub outcome: CommandOutcome,
+}
+
+/// What the double did for `exec` and `tcpip-forward` requests.
+#[derive(Clone, Debug, Default)]
+pub struct RemoteRecords {
+    /// Every `exec` command line received, refused or not, in order.
+    pub exec_commands: Vec<String>,
+    /// Every command run, in the order they ended.
+    pub finished: Vec<FinishedCommand>,
+    /// The port of every remote forward opened.
+    pub forward_ports: Vec<u16>,
+    /// The port of every remote forward cancelled, recorded once its
+    /// listener is closed.
+    pub cancelled_forwards: Vec<u16>,
+}
+
+#[derive(Default)]
+struct RemoteLog {
+    records: Mutex<RemoteRecords>,
+    changed: tokio::sync::Notify,
+}
+
+impl RemoteLog {
+    fn record(&self, change: impl FnOnce(&mut RemoteRecords)) {
+        change(&mut self.records.lock().expect("remote records"));
+        self.changed.notify_waiters();
     }
 }
 
@@ -188,6 +247,9 @@ pub struct SshServerDouble {
     forwarded: Arc<Mutex<Vec<(String, u16)>>>,
     accepted_auth: Arc<Mutex<Vec<String>>>,
     connections: Arc<AtomicUsize>,
+    remote: Arc<RemoteLog>,
+    /// One per accepted connection: aborting it cuts the TCP connection.
+    links: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl SshServerDouble {
@@ -266,8 +328,12 @@ impl SshServerDouble {
         let forwarded_for_task = Arc::clone(&forwarded);
         let accepted_for_task = Arc::clone(&accepted_auth);
         let connections_for_task = Arc::clone(&connections);
+        let remote = Arc::new(RemoteLog::default());
+        let remote_for_task = Arc::clone(&remote);
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let links_for_task = Arc::clone(&links);
         tokio::spawn(async move {
-            while let Ok((stream, _peer)) = listener.accept().await {
+            while let Ok((mut stream, _peer)) = listener.accept().await {
                 connections_for_task.fetch_add(1, Ordering::SeqCst);
                 let handler = DoubleHandler {
                     destinations: destinations.clone(),
@@ -275,10 +341,25 @@ impl SshServerDouble {
                     authorized_fingerprint: authorized_fingerprint.clone(),
                     forwarded: Arc::clone(&forwarded_for_task),
                     accepted_auth: Arc::clone(&accepted_for_task),
+                    remote: Arc::clone(&remote_for_task),
+                    sessions: std::collections::HashMap::new(),
+                    pids: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                    remote_forwards: std::collections::HashMap::new(),
                 };
                 let config = Arc::clone(&config);
+                // The session runs on one end of an in-memory pipe and this
+                // task carries the TCP connection to the other, so aborting
+                // it drops the connection the way a network failure would.
+                let (session_end, mut link_end) = tokio::io::duplex(64 * 1024);
+                let link = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut link_end).await;
+                });
+                links_for_task
+                    .lock()
+                    .expect("links")
+                    .push(link.abort_handle());
                 tokio::spawn(async move {
-                    if let Ok(session) = server::run_stream(config, stream, handler).await {
+                    if let Ok(session) = server::run_stream(config, session_end, handler).await {
                         let _ = session.await;
                     }
                 });
@@ -290,6 +371,35 @@ impl SshServerDouble {
             forwarded,
             accepted_auth,
             connections,
+            remote,
+            links,
+        }
+    }
+
+    /// What the double did for `exec` and `tcpip-forward` requests so far.
+    pub fn remote_records(&self) -> RemoteRecords {
+        self.remote.records.lock().expect("remote records").clone()
+    }
+
+    /// Wait until `check` finds what it needs in the remote records. This
+    /// never times out by itself; bound it in the test.
+    pub async fn wait_for_remote<T>(&self, check: impl Fn(&RemoteRecords) -> Option<T>) -> T {
+        loop {
+            let changed = self.remote.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(found) = check(&self.remote.records.lock().expect("remote records")) {
+                return found;
+            }
+            changed.await;
+        }
+    }
+
+    /// Cut every TCP connection the double has accepted, without an SSH
+    /// disconnect, as a network failure would.
+    pub fn drop_connections(&self) {
+        for link in self.links.lock().expect("links").drain(..) {
+            link.abort();
         }
     }
 
@@ -329,6 +439,156 @@ struct DoubleHandler {
     authorized_fingerprint: Option<String>,
     forwarded: Arc<Mutex<Vec<(String, u16)>>>,
     accepted_auth: Arc<Mutex<Vec<String>>>,
+    remote: Arc<RemoteLog>,
+    /// Session channels opened on this connection and not yet given a
+    /// command.
+    sessions: std::collections::HashMap<ChannelId, Channel<Msg>>,
+    /// The process running on each session channel, for signal requests.
+    pids: Arc<Mutex<std::collections::HashMap<ChannelId, u32>>>,
+    /// This connection's remote forwards, by port: dropping the sender stops
+    /// the forward's listener.
+    remote_forwards: std::collections::HashMap<u32, tokio::sync::oneshot::Sender<()>>,
+}
+
+/// The SSH name of a Unix signal number, for an `exit-signal` report.
+#[cfg(unix)]
+fn sig_for(number: i32) -> Sig {
+    match number {
+        1 => Sig::HUP,
+        2 => Sig::INT,
+        3 => Sig::QUIT,
+        6 => Sig::ABRT,
+        9 => Sig::KILL,
+        13 => Sig::PIPE,
+        14 => Sig::ALRM,
+        15 => Sig::TERM,
+        other => Sig::Custom(other.to_string()),
+    }
+}
+
+fn sig_name(signal: &Sig) -> String {
+    match signal {
+        Sig::ABRT => "ABRT".to_string(),
+        Sig::ALRM => "ALRM".to_string(),
+        Sig::FPE => "FPE".to_string(),
+        Sig::HUP => "HUP".to_string(),
+        Sig::ILL => "ILL".to_string(),
+        Sig::INT => "INT".to_string(),
+        Sig::KILL => "KILL".to_string(),
+        Sig::PIPE => "PIPE".to_string(),
+        Sig::QUIT => "QUIT".to_string(),
+        Sig::SEGV => "SEGV".to_string(),
+        Sig::TERM => "TERM".to_string(),
+        Sig::USR1 => "USR1".to_string(),
+        Sig::Custom(name) => name.clone(),
+    }
+}
+
+/// Run one `exec` command line with `/bin/sh -c`, as sshd does, wired to the
+/// channel: channel data to stdin, stdout to channel data, stderr to
+/// extended data 1, then the exit report, EOF and close. A channel that
+/// closes first kills the process.
+#[cfg(unix)]
+async fn run_command(
+    channel: Channel<Msg>,
+    command: String,
+    handle: server::Handle,
+    pids: Arc<Mutex<std::collections::HashMap<ChannelId, u32>>>,
+    log: Arc<RemoteLog>,
+) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let id = channel.id();
+    let (mut read, write) = channel.split();
+    let finish = |outcome: CommandOutcome| {
+        let command = command.clone();
+        log.record(move |records| records.finished.push(FinishedCommand { command, outcome }));
+    };
+    let spawned = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(_) => {
+            let _ = write.exit_status(127).await;
+            let _ = write.eof().await;
+            let _ = write.close().await;
+            finish(CommandOutcome::SpawnFailed);
+            return;
+        }
+    };
+    if let Some(pid) = child.id() {
+        pids.lock().expect("pids").insert(id, pid);
+    }
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut stdout_writer = write.make_writer();
+    let mut stderr_writer = write.make_writer_ext(Some(1));
+    let copy_stdout = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stdout, &mut stdout_writer).await;
+    });
+    let copy_stderr = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut stderr_writer).await;
+    });
+    // Ends only when the channel closes or the connection goes.
+    let feed = async move {
+        loop {
+            match read.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    if let Some(input) = stdin.as_mut()
+                        && input.write_all(&data).await.is_err()
+                    {
+                        stdin = None;
+                    }
+                }
+                Some(russh::ChannelMsg::Eof) => stdin = None,
+                Some(russh::ChannelMsg::Close) | None => return,
+                Some(_) => {}
+            }
+        }
+    };
+    tokio::pin!(feed);
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = &mut feed => {
+            let _ = child.kill().await;
+            pids.lock().expect("pids").remove(&id);
+            copy_stdout.abort();
+            copy_stderr.abort();
+            finish(CommandOutcome::KilledOnClose);
+            return;
+        }
+    };
+    pids.lock().expect("pids").remove(&id);
+    let _ = copy_stdout.await;
+    let _ = copy_stderr.await;
+    let outcome = match status {
+        Ok(status) => match (status.code(), status.signal()) {
+            (Some(code), _) => {
+                let _ = write.exit_status(code as u32).await;
+                CommandOutcome::Exited(code)
+            }
+            (None, Some(signal)) => {
+                let _ = handle
+                    .exit_signal_request(id, sig_for(signal), false, String::new(), "en".into())
+                    .await;
+                CommandOutcome::Signalled(signal)
+            }
+            (None, None) => CommandOutcome::SpawnFailed,
+        },
+        Err(_) => CommandOutcome::SpawnFailed,
+    };
+    let _ = write.eof().await;
+    let _ = write.close().await;
+    finish(outcome);
 }
 
 impl server::Handler for DoubleHandler {
@@ -414,6 +674,131 @@ impl server::Handler for DoubleHandler {
             }
         }
         Ok(())
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.sessions.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data).into_owned();
+        self.remote
+            .record(|records| records.exec_commands.push(command.clone()));
+        let opened = self.sessions.remove(&channel);
+        #[cfg(unix)]
+        if self.options.allow_exec
+            && let Some(opened) = opened
+        {
+            session.channel_success(channel)?;
+            tokio::spawn(run_command(
+                opened,
+                command,
+                session.handle(),
+                Arc::clone(&self.pids),
+                Arc::clone(&self.remote),
+            ));
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        drop(opened);
+        session.channel_failure(channel)?;
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal: Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let pid = self.pids.lock().expect("pids").get(&channel).copied();
+        if let Some(pid) = pid {
+            let name = sig_name(&signal);
+            tokio::spawn(async move {
+                let _ = tokio::process::Command::new("/bin/kill")
+                    .arg(format!("-{name}"))
+                    .arg(pid.to_string())
+                    .status()
+                    .await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if !self.options.allow_remote_forwarding || address != "127.0.0.1" || *port != 0 {
+            return Ok(false);
+        }
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+            return Ok(false);
+        };
+        let Ok(bound) = listener.local_addr() else {
+            return Ok(false);
+        };
+        let bound = bound.port();
+        *port = u32::from(bound);
+        let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
+        self.remote_forwards.insert(u32::from(bound), stop_tx);
+        self.remote
+            .record(|records| records.forward_ports.push(bound));
+        let handle = session.handle();
+        let log = Arc::clone(&self.remote);
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    _ = &mut stop => break,
+                };
+                let Ok((mut inbound, peer)) = accepted else {
+                    break;
+                };
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    let opened = handle
+                        .channel_open_forwarded_tcpip(
+                            "127.0.0.1",
+                            u32::from(bound),
+                            peer.ip().to_string(),
+                            u32::from(peer.port()),
+                        )
+                        .await;
+                    if let Ok(channel) = opened {
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut inbound).await;
+                    }
+                });
+            }
+            drop(listener);
+            log.record(|records| records.cancelled_forwards.push(bound));
+        });
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        _address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        // Dropping the sender stops the listener.
+        Ok(self.remote_forwards.remove(&port).is_some())
     }
 }
 

@@ -49,6 +49,7 @@ use std::time::Duration;
 use gotatun::packet::{Ip, Packet};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{dns, tcp, udp};
+use smoltcp::storage::PagePool;
 use smoltcp::time::Instant;
 use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr as SmolCidr};
 use tokio::sync::Notify;
@@ -65,10 +66,12 @@ use crate::wireguard::udp::{UdpQueue, WgUdpSocket};
 /// How many sockets one tunnel may have open at once when its spec asks for
 /// no other number.
 ///
-/// A TCP socket at the plain default sizes holds 128 KiB of buffers, so 256
-/// sockets is 32 MiB and 1024 is 128 MiB; on a download-tuned tunnel each
-/// holds 2 MiB. A socket given sizes of its own ([`TcpBuffers`]) holds those,
-/// so a tunnel's memory is its socket count times the sizes its callers
+/// A TCP socket's buffers hold pages only for the octets in them, so an idle
+/// socket holds none and its sizes are the most it can hold. At the plain
+/// default sizes that is 128 KiB, so 256 sockets hold at most 32 MiB and 1024
+/// at most 128 MiB; on a download-tuned tunnel each holds at most 2 MiB. A
+/// socket given sizes of its own ([`TcpBuffers`]) holds at most those, so a
+/// tunnel's memory is bounded by its socket count times the sizes its callers
 /// chose: the caller bounds it, not this cap. A dial past the cap fails with
 /// [`TunnelError::AtCapacity`], which says the tunnel is full rather than
 /// broken, so a caller can wait or go elsewhere.
@@ -77,8 +80,8 @@ pub const DEFAULT_MAX_SOCKETS: usize = 256;
 /// The fewest sockets a tunnel may be capped at.
 pub const MIN_MAX_SOCKETS: usize = 16;
 
-/// The most sockets a tunnel may be capped at: 512 MiB of TCP buffers at the
-/// plain default sizes.
+/// The most sockets a tunnel may be capped at: at most 512 MiB of TCP
+/// buffers at the plain default sizes.
 pub const MAX_MAX_SOCKETS: usize = 4096;
 
 /// The cap a tunnel asking for `asked` sockets runs with: `asked`, held
@@ -91,12 +94,12 @@ pub fn socket_cap(asked: usize) -> usize {
 /// asked of [`WgStack::listen`] is held to this, as `listen(2)` holds one to
 /// `SOMAXCONN`.
 ///
-/// Each listening socket owns a full pair of TCP buffers and one of the
-/// tunnel's socket slots, so the backlog is memory taken from the cap before
-/// any connection arrives. 64 is a quarter of [`DEFAULT_MAX_SOCKETS`]: a
-/// listener on a default tunnel always leaves three quarters of it for dials
-/// and accepted connections, and 64 sockets still take a burst of handshakes
-/// that arrive together.
+/// Each listening socket takes one of the tunnel's socket slots, so the
+/// backlog is taken from the cap before any connection arrives; its buffers
+/// hold no pages until a connection puts octets in them. 64 is a quarter of
+/// [`DEFAULT_MAX_SOCKETS`]: a listener on a default tunnel always leaves three
+/// quarters of it for dials and accepted connections, and 64 sockets still
+/// take a burst of handshakes that arrive together.
 pub const MAX_LISTEN_BACKLOG: usize = 64;
 
 /// Send and receive buffer per TCP socket, each way.
@@ -132,9 +135,9 @@ pub const MIN_TCP_BUFFER_BYTES: usize = 16 * 1024;
 /// Every capacity up to this one takes a shift of 14 or less.
 ///
 /// This bound only keeps the window arithmetic valid. It does not bound
-/// memory: a socket's buffers are allocated at their full size when the
-/// socket is made, so the caller that chooses the sizes, times the sockets
-/// open, bounds what a tunnel holds.
+/// memory: a socket's buffers take pages as octets arrive, up to their full
+/// size, so the caller that chooses the sizes, times the sockets open,
+/// bounds what a tunnel can hold.
 pub const MAX_TCP_BUFFER_BYTES: usize = (u16::MAX as usize) << 14;
 
 /// The receive and send buffer sizes of one TCP socket inside a tunnel.
@@ -147,8 +150,8 @@ pub const MAX_TCP_BUFFER_BYTES: usize = (u16::MAX as usize) << 14;
 ///
 /// Both are held between [`MIN_TCP_BUFFER_BYTES`] and
 /// [`MAX_TCP_BUFFER_BYTES`]. Within those the caller decides: a socket's
-/// buffers are memory the tunnel holds for as long as the socket lives, so
-/// the sizes asked for, times the sockets open, are what a tunnel costs.
+/// buffers hold pages only for the octets in them, up to these sizes, so the
+/// sizes asked for, times the sockets open, are the most a tunnel can cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TcpBuffers {
     receive: usize,
@@ -528,8 +531,9 @@ impl SocketSlots {
 }
 
 /// Whether `socket` is the empty stand-in an aborter leaves under a living
-/// stream's handle. Every real TCP socket holds both buffers at no less than
-/// [`MIN_TCP_BUFFER_BYTES`], so empty buffers mark the stand-in alone.
+/// stream's handle. Every real TCP socket has both buffers sized at no less
+/// than [`MIN_TCP_BUFFER_BYTES`], so buffers of no size mark the stand-in
+/// alone.
 pub(crate) fn is_stand_in(socket: &tcp::Socket<'_>) -> bool {
     socket.recv_capacity() == 0 && socket.send_capacity() == 0
 }
@@ -543,6 +547,15 @@ struct Abortable {
     /// Its index in `closing`, once its stream has been dropped.
     closing: Option<usize>,
 }
+
+/// The size of one page of a TCP socket buffer.
+const TCP_PAGE_BYTES: usize = 16 * 1024;
+
+/// How many free pages a stack keeps for reuse: 1 MiB at 16 KiB pages, one
+/// download-tuned buffer's worth. Enough that a busy connection's pages cycle
+/// through the pool instead of the allocator, and small beside the buffers
+/// themselves; a page released past it is freed.
+const TCP_FREE_PAGES: usize = 64;
 
 /// The smoltcp state itself. Only ever touched under [`StackShared`]'s lock.
 pub(crate) struct StackInner {
@@ -568,6 +581,9 @@ pub(crate) struct StackInner {
     open_sockets: Arc<SocketSlots>,
     /// What a TCP socket that asks for no sizes of its own gets.
     tcp_buffers: TcpBuffers,
+    /// Free pages for this stack's TCP socket buffers, which hold pages only
+    /// for the octets in them.
+    page_pool: PagePool,
     /// The ports listeners on this stack hold, each for as long as its
     /// listener lives, whether or not a socket is listening on it now.
     listen_ports: HashSet<u16>,
@@ -613,8 +629,8 @@ impl StackInner {
     pub(crate) fn add_tcp_socket(&mut self, buffers: Option<TcpBuffers>) -> SocketHandle {
         let buffers = buffers.unwrap_or(self.tcp_buffers);
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; buffers.receive()]),
-            tcp::SocketBuffer::new(vec![0u8; buffers.send()]),
+            tcp::SocketBuffer::with_pool(buffers.receive(), &self.page_pool),
+            tcp::SocketBuffer::with_pool(buffers.send(), &self.page_pool),
         );
         socket.set_nagle_enabled(false);
         self.sockets.add(socket)
@@ -1131,6 +1147,7 @@ impl WgStack {
         let shared = Arc::new(StackShared {
             inner: Mutex::new(StackInner {
                 tcp_buffers: TcpBuffers::default_for(config.download_tuning),
+                page_pool: PagePool::new(TCP_PAGE_BYTES, TCP_FREE_PAGES),
                 iface,
                 sockets,
                 freed_tokens: HashMap::new(),

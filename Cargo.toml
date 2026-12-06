@@ -15,7 +15,7 @@ default = []
 # `scryer-plugins` and `scryer-infrastructure-acquisition` that prove their
 # egress really travels through a tunnel. Never enabled in a product build.
 test-support = []
-http3 = ["dep:bytes", "dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls", "dep:webpki-roots"]
+http3 = ["dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
 # The whole reason this crate exists: russh (and only russh) may depend on the
@@ -58,8 +58,14 @@ russh = { git = "https://github.com/scryer-media/russh.git", tag = "v0.66.0-scry
 # families, and the TCP/UDP/DNS sockets. `async` is what makes the Tokio
 # wrappers real futures — smoltcp registers our task wakers on its sockets and
 # wakes them from the stack pump, so nothing in this crate spins.
+#
+# smoltcp comes from Scryer's fork of 0.14.0, which adds three features, all
+# on: `socket-tcp-paged` (a TCP socket buffer holds pages only for the octets
+# in it), `iface-egress-skip` (egress passes over TCP and UDP sockets with
+# nothing due) and `iface-tcp-lookup` (TCP ingress finds a connection's socket
+# by its four-tuple instead of scanning every socket).
 gotatun = { version = "0.10.3", default-features = false, features = ["aws-lc-rs", "device"] }
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-udp", "socket-dns", "assembler-max-segment-count-32"] }
+smoltcp = { git = "https://github.com/scryer-media/smoltcp.git", tag = "v0.14.0-scryer.1", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-tcp-paged", "socket-udp", "socket-dns", "assembler-max-segment-count-32", "iface-egress-skip", "iface-tcp-lookup"] }
 # gotatun's `Peer::allowed_ips` is `Vec<ipnetwork::IpNetwork>` and gotatun does
 # not re-export the crate, so a peer cannot be built without naming it. Pinned
 # to the version gotatun already resolves, so no second copy enters the tree.
@@ -70,10 +76,13 @@ async-trait = "0.1"
 thiserror = "2.0"
 tracing = "0.1"
 socket2 = { version = "0.6", features = ["all"] }
+# russh hands channel data over as `Bytes`; a remote command's output queue
+# passes those buffers on without copying them. Already in the tree through
+# russh.
+bytes = "1"
 
 # Optional HTTP/3 CONNECT transport. Keep the existing AWS-LC backend;
 # Quinn's default features would otherwise introduce ring.
-bytes = { version = "1", optional = true }
 http = { version = "1", optional = true }
 h3 = { version = "0.0.8", path = "vendor/h3", optional = true }
 h3-quinn = { version = "0.0.10", path = "vendor/h3-quinn", optional = true }
@@ -90,4 +99,8 @@ required-features = ["http3"]
 
 [[example]]
 name = "wireguard_loopback_bulk"
+required-features = ["test-support"]
+
+[[example]]
+name = "wireguard_socket_scale"
 required-features = ["test-support"]
