@@ -612,16 +612,7 @@ async fn goaway_keeps_existing_streams_and_reconnects_for_later_dials() {
     let fixture = Fixture::start(Mode::Goaway).await;
     let provider = fixture.provider();
     let mut old = provider.dial("old.invalid", 563).await.unwrap();
-    timeout(Duration::from_secs(3), async {
-        loop {
-            if provider.dial("later.invalid", 563).await.is_err() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    goaway_received(&provider).await;
     echo(&provider, "recovered.invalid").await;
     old.write_all(b"still alive").await.unwrap();
     let mut data = [0; 11];
@@ -634,6 +625,63 @@ async fn goaway_keeps_existing_streams_and_reconnects_for_later_dials() {
     provider.shutdown().await;
 }
 
+/// Sends probe requests on the current session until one is refused because
+/// the client has taken in the server's GOAWAY: from then on the session
+/// still looks usable, but opens no new stream. A probe sent before that is
+/// answered or rejected by the server, and its stream is dropped.
+async fn goaway_received(provider: &Http3TunnelProvider) -> Arc<Session> {
+    let session = provider.sessions.lock().unwrap().current.clone().unwrap();
+    let mut sender = session.sender.clone();
+    loop {
+        let probe = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("probe.invalid:563")
+            .version(http::Version::HTTP_3)
+            .body(())
+            .unwrap();
+        let Ok(mut request) = sender.send_request(probe).await else {
+            return session;
+        };
+        let _ = request.recv_response().await;
+    }
+}
+
+#[tokio::test]
+async fn a_dial_that_meets_a_session_past_goaway_uses_a_new_one() {
+    let fixture = Fixture::start(Mode::Goaway).await;
+    let provider = fixture.provider();
+    // Held, so the first connection stays open while it drains.
+    let _old = provider.dial("old.invalid", 563).await.unwrap();
+    let first = goaway_received(&provider).await;
+    assert!(first.usable());
+
+    let mut stream = provider.dial("next.invalid", 563).await.unwrap();
+    stream.write_all(b"next payload").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut answer = [0; 12];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"next payload");
+    assert!(first.retiring.load(Ordering::Acquire));
+    assert_eq!(fixture.connections.load(Ordering::SeqCst), 2);
+    let authorities = fixture.authorities.lock().unwrap().clone();
+    assert_eq!(
+        authorities.first().map(String::as_str),
+        Some("old.invalid:563")
+    );
+    assert_eq!(
+        authorities.last().map(String::as_str),
+        Some("next.invalid:563")
+    );
+    assert_eq!(
+        authorities
+            .iter()
+            .filter(|authority| authority.as_str() == "next.invalid:563")
+            .count(),
+        1
+    );
+    provider.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_full_provider_wakes_its_waiters_when_a_draining_session_closes() {
     let fixture = Fixture::start(Mode::Goaway).await;
@@ -643,7 +691,7 @@ async fn a_full_provider_wakes_its_waiters_when_a_draining_session_closes() {
     let mut held = Vec::new();
     while held.len() < MAX_SESSIONS {
         held.push(provider.dial("held.invalid", 563).await.unwrap());
-        while provider.dial("draining.invalid", 563).await.is_ok() {}
+        goaway_received(&provider).await;
     }
     let Err(TunnelError::AtCapacity { open, freed }) = provider.dial("full.invalid", 563).await
     else {

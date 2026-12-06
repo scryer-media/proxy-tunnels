@@ -376,22 +376,40 @@ impl TunnelProvider for Http3TunnelProvider {
                 .acquire_owned()
                 .await
                 .map_err(|_| self.connect_error("provider stopped"))?;
-            let session = self.session(deadline).await?;
-            let mut request = http::Request::builder()
-                .method(http::Method::CONNECT)
-                .uri(authority.as_str())
-                .version(http::Version::HTTP_3);
-            if let Some(credentials) = &self.spec.credentials {
-                request = request.header(http::header::PROXY_AUTHORIZATION, credentials.header());
-            }
-            let request = request
-                .body(())
-                .map_err(|_| TunnelError::Configuration("invalid CONNECT request".into()))?;
-            let mut sender = session.sender.clone();
-            let request = sender.send_request(request).await.map_err(|_| {
-                session.retiring.store(true, Ordering::Release);
-                self.connect_error("HTTP/3 connection cannot open a new stream")
-            })?;
+            let connect_request = || {
+                let mut request = http::Request::builder()
+                    .method(http::Method::CONNECT)
+                    .uri(authority.as_str())
+                    .version(http::Version::HTTP_3);
+                if let Some(credentials) = &self.spec.credentials {
+                    request =
+                        request.header(http::header::PROXY_AUTHORIZATION, credentials.header());
+                }
+                request
+                    .body(())
+                    .map_err(|_| TunnelError::Configuration("invalid CONNECT request".into()))
+            };
+            let mut session = self.session(deadline).await?;
+            let mut repeated = false;
+            let request = loop {
+                let mut sender = session.sender.clone();
+                match sender.send_request(connect_request()?).await {
+                    Ok(request) => break request,
+                    Err(_) => {
+                        session.retiring.store(true, Ordering::Release);
+                        if repeated {
+                            return Err(
+                                self.connect_error("HTTP/3 connection cannot open a new stream")
+                            );
+                        }
+                        // A session past GOAWAY still looks usable until a
+                        // request is refused. Nothing reached the proxy, so
+                        // the request goes once more on a new session.
+                        repeated = true;
+                        session = self.session(deadline).await?;
+                    }
+                }
+            };
             let mut pending = PendingRequest(Some(request));
             let response = loop {
                 let response = pending
