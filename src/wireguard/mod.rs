@@ -95,7 +95,8 @@ pub use spec::{
 };
 pub use stack::{
     DEFAULT_MAX_SOCKETS, MAX_LISTEN_BACKLOG, MAX_MAX_SOCKETS, MAX_TCP_BUFFER_BYTES,
-    MIN_MAX_SOCKETS, MIN_TCP_BUFFER_BYTES, TcpBuffers, WgStack, socket_cap,
+    MIN_MAX_SOCKETS, MIN_TCP_BUFFER_BYTES, TCP_PAGE_BYTES, TcpBuffers, TcpMemory, WgStack,
+    socket_cap,
 };
 pub use tcp::{WgTcpAborter, WgTcpListener, WgTcpStream};
 pub use udp::WgUdpSocket;
@@ -342,6 +343,7 @@ impl Drop for WgTunnel {
 struct Settings {
     spec: WireGuardSpec,
     download_tuning: bool,
+    tcp_memory: Option<TcpMemory>,
     capture: Option<std::path::PathBuf>,
     udp_factory: Option<Arc<dyn crate::endpoint::UdpSocketFactory>>,
     datagram: Option<Arc<dyn DatagramTransport>>,
@@ -412,6 +414,7 @@ impl WireGuardTunnelProvider {
             settings: Arc::new(Settings {
                 spec,
                 download_tuning: false,
+                tcp_memory: None,
                 capture: None,
                 udp_factory: None,
                 datagram: None,
@@ -439,6 +442,14 @@ impl WireGuardTunnelProvider {
     /// runtime workers. Each tunnel then uses at most one core.
     pub fn with_download_tuning(mut self) -> Self {
         Arc::make_mut(&mut self.settings).download_tuning = true;
+        self
+    }
+
+    /// Bound what the tunnel's TCP socket buffers hold: see [`TcpMemory`].
+    /// For a caller that budgets the tunnel's memory itself; without it the
+    /// buffers are bounded only by their sizes.
+    pub fn with_tcp_memory(mut self, memory: TcpMemory) -> Self {
+        Arc::make_mut(&mut self.settings).tcp_memory = Some(memory);
         self
     }
 
@@ -593,6 +604,14 @@ impl WireGuardTunnelProvider {
             Some(tunnel) => tunnel.health() != Health::Dead && tunnel.stack.listening_on(port),
             None => false,
         }
+    }
+
+    /// The bytes of pages the TCP socket buffers of the tunnel that is up now
+    /// hold, or zero with no tunnel up. With [`Self::with_tcp_memory`] set
+    /// this never passes the bound it describes.
+    pub fn tcp_buffer_bytes(&self) -> usize {
+        self.current()
+            .map_or(0, |tunnel| tunnel.stack.tcp_buffer_bytes())
     }
 
     /// The tunnel that is up now, if there is one; a tunnel still coming up
@@ -1012,6 +1031,7 @@ impl TunnelBuilder {
                 proxy_config_id: self.settings.spec.proxy_config_id.clone(),
                 download_tuning: self.settings.download_tuning,
                 max_sockets: stack::socket_cap(self.settings.spec.max_sockets),
+                tcp_memory: self.settings.tcp_memory,
             },
             capture,
         );

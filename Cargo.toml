@@ -1,6 +1,6 @@
 [package]
 name = "proxy-tunnels"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2024"
 description = "First-party SSH, userspace WireGuard and optional HTTP/3 tunnels for Scryer and Weaver"
 license = "GPL-3.0-only"
@@ -65,7 +65,7 @@ russh = { git = "https://github.com/scryer-media/russh.git", tag = "v0.66.0-scry
 # nothing due) and `iface-tcp-lookup` (TCP ingress finds a connection's socket
 # by its four-tuple instead of scanning every socket).
 gotatun = { version = "0.10.3", default-features = false, features = ["aws-lc-rs", "device"] }
-smoltcp = { git = "https://github.com/scryer-media/smoltcp.git", tag = "v0.14.0-scryer.1", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-tcp-paged", "socket-udp", "socket-dns", "assembler-max-segment-count-32", "iface-egress-skip", "iface-tcp-lookup"] }
+smoltcp = { git = "https://github.com/scryer-media/smoltcp.git", tag = "v0.14.0-scryer.3", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-tcp-paged", "socket-udp", "socket-dns", "assembler-max-segment-count-32", "iface-egress-skip", "iface-tcp-lookup"] }
 # gotatun's `Peer::allowed_ips` is `Vec<ipnetwork::IpNetwork>` and gotatun does
 # not re-export the crate, so a peer cannot be built without naming it. Pinned
 # to the version gotatun already resolves, so no second copy enters the tree.
