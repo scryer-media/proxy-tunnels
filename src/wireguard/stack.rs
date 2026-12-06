@@ -11,9 +11,14 @@
 //!   attention, or smoltcp's own `poll_delay` expiring.
 //! * A **socket wrapper** (`poll_read`, `poll_write`, a pending connect)
 //!   takes the same lock for a few microseconds, tries the operation, and on
-//!   would-block registers *its own task waker* on the smoltcp socket. smoltcp
+//!   would-block registers a waker for its task on the smoltcp socket. smoltcp
 //!   wakes those wakers from inside `poll`, so a reader wakes exactly when its
 //!   data arrives. Nothing in this crate polls in a loop.
+//! * A stream's read and write do not wait for the lock at all. A pass holds
+//!   it for as long as a burst of packets takes, and a task parked on it
+//!   holds up a runtime thread, so one that finds it taken gives way and is
+//!   woken when it is let go. For the same reason a pass wakes stream tasks
+//!   only after it has let go ([`crate::wireguard::wakes`]).
 //!
 //! No `await` ever happens while the lock is held, so the mutex can never be
 //! held across a suspension point and there is no lock ordering to get wrong.
@@ -43,7 +48,7 @@ use std::future::poll_fn;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use gotatun::packet::{Ip, Packet};
@@ -62,6 +67,7 @@ use crate::wireguard::phy::{Outbound, PACKET_QUEUE_DEPTH, WgPhy};
 use crate::wireguard::spec::IpCidr;
 use crate::wireguard::tcp::{WgTcpListener, WgTcpStream};
 use crate::wireguard::udp::{UdpQueue, WgUdpSocket};
+use crate::wireguard::wakes::DeferredWakes;
 
 /// How many sockets one tunnel may have open at once when its spec asks for
 /// no other number.
@@ -342,6 +348,13 @@ impl StackConfig {
 /// Everything the pump and the socket wrappers share.
 pub(crate) struct StackShared {
     inner: Mutex<StackInner>,
+    /// The stream wakes a pass raises, held until it has let the lock go.
+    wakes: Arc<DeferredWakes>,
+    /// Tasks that found the lock taken and gave way instead of parking
+    /// their thread on it. Whoever lets the lock go wakes them.
+    lock_waiters: Mutex<Vec<Waker>>,
+    /// Whether [`Self::lock_waiters`] may hold a task.
+    lock_waited: std::sync::atomic::AtomicBool,
     /// Rung by anything that gave smoltcp work to do, so the pump runs a poll
     /// without waiting for its timer.
     wake: Notify,
@@ -411,8 +424,88 @@ impl StackShared {
     pub(crate) fn peek_stack<R>(&self, f: impl FnOnce(&mut StackInner) -> R) -> R {
         #[cfg(test)]
         self.counts.lock();
-        let mut inner = self.inner.lock().expect("tunnel stack lock poisoned");
-        f(&mut inner)
+        let result = {
+            let mut inner = self.inner.lock().expect("tunnel stack lock poisoned");
+            f(&mut inner)
+        };
+        self.wake_lock_waiters();
+        result
+    }
+
+    /// Like [`Self::peek_stack`], for a task's poll: when the lock is taken
+    /// the task is not parked on it, which would hold up a runtime thread for
+    /// as long as a pass takes. It gets `None`, to answer `Poll::Pending`
+    /// with, and is woken when the lock is let go.
+    pub(crate) fn try_peek_stack<R>(
+        &self,
+        context: &Context<'_>,
+        f: impl FnOnce(&mut StackInner) -> R,
+    ) -> Option<R> {
+        let mut inner = match self.try_lock() {
+            Some(inner) => inner,
+            None => {
+                self.lock_waiters
+                    .lock()
+                    .expect("lock waiters lock poisoned")
+                    .push(context.waker().clone());
+                self.lock_waited.store(true, Ordering::SeqCst);
+                // The holder may have let go before it could see this task
+                // waiting, so look once more. A holder still there lets go
+                // after the flag was set, and wakes this task.
+                self.try_lock()?
+            }
+        };
+        #[cfg(test)]
+        self.counts.lock();
+        let result = f(&mut inner);
+        drop(inner);
+        self.wake_lock_waiters();
+        Some(result)
+    }
+
+    fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, StackInner>> {
+        match self.inner.try_lock() {
+            Ok(inner) => Some(inner),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("tunnel stack lock poisoned"),
+        }
+    }
+
+    /// Wake the tasks that gave way to a holder of the lock. Called by every
+    /// holder once it has let go.
+    fn wake_lock_waiters(&self) {
+        if !self.lock_waited.load(Ordering::SeqCst)
+            || !self.lock_waited.swap(false, Ordering::SeqCst)
+        {
+            return;
+        }
+        let waiters = std::mem::take(
+            &mut *self
+                .lock_waiters
+                .lock()
+                .expect("lock waiters lock poisoned"),
+        );
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+
+    /// Run one pass of the stack, `f`, under the lock. The stream tasks it
+    /// wakes are woken after the lock is let go: woken under it, each would
+    /// run straight into it. `woken` only lends its allocation.
+    pub(crate) fn run_pass<R>(
+        &self,
+        woken: &mut Vec<Waker>,
+        f: impl FnOnce(&mut StackInner) -> R,
+    ) -> R {
+        self.wakes.begin();
+        let result = self.peek_stack(f);
+        self.wakes.finish(woken);
+        result
+    }
+
+    pub(crate) fn wakes(&self) -> &Arc<DeferredWakes> {
+        &self.wakes
     }
 
     #[cfg(test)]
@@ -1289,6 +1382,9 @@ impl WgStack {
 
         let open_sockets = Arc::new(SocketSlots::default());
         let shared = Arc::new(StackShared {
+            wakes: Arc::new(DeferredWakes::default()),
+            lock_waiters: Mutex::new(Vec::new()),
+            lock_waited: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(StackInner {
                 tcp_buffers: TcpBuffers::default_for(config.download_tuning),
                 page_pool: match config.tcp_memory {
@@ -1742,8 +1838,10 @@ async fn pump(shared: Arc<StackShared>, mut inbound: InboundRx, shutdown: Arc<No
     let timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(timer);
 
+    let mut woken = Vec::new();
+
     loop {
-        let delay = shared.peek_stack(|stack| stack.poll());
+        let delay = shared.run_pass(&mut woken, |stack| stack.poll());
 
         // Take the notification future *before* deciding to sleep: a wake that
         // arrives while we were polling has already left its permit, so it is
@@ -4302,6 +4400,7 @@ mod link_tests {
     /// either stack's wake or its next protocol timer.
     async fn drive_engines(near: WgStack, far: WgStack) {
         let (mut to_far, mut to_near) = (Vec::new(), Vec::new());
+        let mut woken = Vec::new();
         loop {
             let near_woken = near.shared.notified();
             let far_woken = far.shared.notified();
@@ -4310,10 +4409,10 @@ mod link_tests {
             far_woken.as_mut().enable();
             let near_delay = near
                 .shared
-                .peek_stack(|inner| inner.pass(&mut to_near, &mut to_far));
+                .run_pass(&mut woken, |inner| inner.pass(&mut to_near, &mut to_far));
             let far_delay = far
                 .shared
-                .peek_stack(|inner| inner.pass(&mut to_far, &mut to_near));
+                .run_pass(&mut woken, |inner| inner.pass(&mut to_far, &mut to_near));
             if !to_near.is_empty() || !to_far.is_empty() {
                 tokio::task::yield_now().await;
                 continue;
@@ -4381,6 +4480,133 @@ mod link_tests {
             panic!("the far side was not reset: {read:?}");
         };
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// Two engine-built stacks with one connection between them, as
+    /// (near, far, dialled on near, accepted on far), and nothing driving
+    /// either stack any more.
+    async fn engine_pair() -> (WgStack, WgStack, WgTcpStream, WgTcpStream) {
+        let near = WgStack::build_for_engine(config("10.9.0.1/24"));
+        let far = WgStack::build_for_engine(config("10.9.0.2/24"));
+        let driver = tokio::spawn(drive_engines(near.clone(), far.clone()));
+        let mut listener = far.listen(PORT, 1).unwrap();
+        let (accepted, dialled) = tokio::join!(
+            listener.accept(),
+            near.connect(
+                SocketAddr::from(([10, 9, 0, 2], PORT)),
+                // Far above any run; the test runner bounds the test.
+                Duration::from_secs(3600),
+            )
+        );
+        driver.abort();
+        let _ = driver.await;
+        (near, far, dialled.unwrap(), accepted.unwrap())
+    }
+
+    /// A task waker that records, at each wake, whether the stack's lock
+    /// was free.
+    struct WokenWith {
+        stack: std::sync::Weak<StackShared>,
+        lock_free: Mutex<Vec<bool>>,
+    }
+
+    impl std::task::Wake for WokenWith {
+        fn wake(self: Arc<Self>) {
+            let free = self
+                .stack
+                .upgrade()
+                .is_some_and(|stack| stack.inner.try_lock().is_ok());
+            self.lock_free.lock().unwrap().push(free);
+        }
+    }
+
+    /// A reader waiting on its socket is woken by the pass that brings its
+    /// bytes only once that pass has let the stack's lock go. The probe is
+    /// shown to see the lock held when it is: a poll outside `run_pass`
+    /// wakes the reader under the lock.
+    #[tokio::test]
+    async fn a_pass_wakes_a_waiting_reader_after_it_lets_the_lock_go() {
+        let (near, far, mut dialled, mut accepted) = engine_pair().await;
+        let probe = Arc::new(WokenWith {
+            stack: Arc::downgrade(&far.shared),
+            lock_free: Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut context = Context::from_waker(&waker);
+        let mut idle = Context::from_waker(Waker::noop());
+        let (mut to_far, mut woken) = (Vec::new(), Vec::new());
+        let mut buffer = [0u8; 16];
+
+        for deferred in [true, false] {
+            let read = std::pin::pin!(accepted.read(&mut buffer)).poll(&mut context);
+            assert!(read.is_pending(), "nothing sent yet: {read:?}");
+            let written = std::pin::pin!(dialled.write(b"x")).poll(&mut idle);
+            assert!(matches!(written, Poll::Ready(Ok(1))), "{written:?}");
+            near.shared
+                .run_pass(&mut woken, |inner| inner.pass(&mut Vec::new(), &mut to_far));
+            let before = probe.lock_free.lock().unwrap().len();
+            if deferred {
+                far.shared
+                    .run_pass(&mut woken, |inner| inner.pass(&mut to_far, &mut Vec::new()));
+            } else {
+                far.shared
+                    .peek_stack(|inner| inner.pass(&mut to_far, &mut Vec::new()));
+            }
+            assert_eq!(
+                probe.lock_free.lock().unwrap()[before..],
+                [deferred],
+                "one wake, with the lock free only after a pass that defers"
+            );
+            let read = std::pin::pin!(accepted.read(&mut buffer)).poll(&mut context);
+            assert!(matches!(read, Poll::Ready(Ok(1))), "{read:?}");
+        }
+    }
+
+    /// A read or a write that finds the stack's lock taken does not park its
+    /// thread on it: it answers pending, and is woken when the lock is let
+    /// go.
+    #[tokio::test]
+    async fn a_poll_that_finds_the_lock_taken_gives_way_and_is_woken() {
+        use crate::wireguard::wakes::tests::Counted;
+        let (_near, far, _dialled, mut accepted) = engine_pair().await;
+        let (reader, read_waker) = Counted::pair();
+        let (writer, write_waker) = Counted::pair();
+        let mut buffer = [0u8; 16];
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let shared = Arc::clone(&far.shared);
+        let holder = std::thread::spawn(move || {
+            shared.peek_stack(|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        entered_rx.recv().unwrap();
+        let (locks, _) = far.shared.counts.read();
+
+        let read =
+            std::pin::pin!(accepted.read(&mut buffer)).poll(&mut Context::from_waker(&read_waker));
+        assert!(read.is_pending(), "{read:?}");
+        let written =
+            std::pin::pin!(accepted.write(b"x")).poll(&mut Context::from_waker(&write_waker));
+        assert!(written.is_pending(), "{written:?}");
+        assert_eq!((reader.count(), writer.count()), (0, 0));
+        assert_eq!(far.shared.counts.read().0, locks, "neither took the lock");
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!((reader.count(), writer.count()), (1, 1));
+
+        // With the lock free both go ahead, and nobody is left to wake.
+        let written =
+            std::pin::pin!(accepted.write(b"x")).poll(&mut Context::from_waker(&write_waker));
+        assert!(matches!(written, Poll::Ready(Ok(1))), "{written:?}");
+        let read =
+            std::pin::pin!(accepted.read(&mut buffer)).poll(&mut Context::from_waker(&read_waker));
+        assert!(read.is_pending(), "nothing was sent: {read:?}");
+        far.shared.peek_stack(|_| ());
+        assert_eq!((reader.count(), writer.count()), (1, 1));
     }
 
     /// Every tunnel TCP socket, dialled or accepted, has Nagle off, so a

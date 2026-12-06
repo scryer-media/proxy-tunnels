@@ -450,6 +450,7 @@ impl Engine {
         let mut outbound: Vec<Packet<Ip>> = Vec::with_capacity(PACKET_QUEUE_DEPTH);
         let mut wire: Vec<(Packet, SocketAddr)> = Vec::with_capacity(PACKET_QUEUE_DEPTH);
         let mut chunk: Vec<(Packet, SocketAddr)> = Vec::new();
+        let mut woken = Vec::new();
         let timer = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(timer);
         let mut next_tick = tokio::time::Instant::now() + TIMER_TICK;
@@ -479,7 +480,8 @@ impl Engine {
                 self.run_timers(now, &mut wire);
             }
 
-            let delay = shared.peek_stack(|stack| stack.pass(&mut inbound, &mut outbound));
+            let delay =
+                shared.run_pass(&mut woken, |stack| stack.pass(&mut inbound, &mut outbound));
             // A full queue means the stack had more to send than one pass
             // takes: go round again at once rather than wait.
             let more = outbound.len() >= PACKET_QUEUE_DEPTH;
