@@ -292,12 +292,24 @@ const EPHEMERAL_LAST: u16 = 65535;
 /// Counts stacks ever started in this process; part of each stack's seed.
 static STACKS_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How long a closed socket may linger before its slot is reclaimed by force.
+/// How long a closed socket may linger with nothing heard for what it still
+/// has to send, before its slot is reclaimed by force.
 ///
 /// A graceful close needs a round trip for the FIN and its acknowledgement.
 /// Past this, the connection is not coming back and holding the slot only
-/// starves new dials.
+/// starves new dials. A far side that is still acknowledging what was queued
+/// starts the time again, so a slow reader is sent everything, up to
+/// [`LINGER_CEILING`].
 const LINGER: Duration = Duration::from_secs(10);
+
+/// The longest a closed socket lingers, however steadily the far side takes
+/// what was queued: one that takes it a little at a time cannot hold a slot
+/// for good.
+const LINGER_CEILING: Duration = Duration::from_secs(60);
+
+fn smoltcp_duration(duration: Duration) -> smoltcp::time::Duration {
+    smoltcp::time::Duration::from_micros(duration.as_micros() as u64)
+}
 
 /// What one stack needs to come up.
 #[derive(Clone, Debug)]
@@ -454,7 +466,7 @@ impl StackShared {
     pub(crate) fn claim_socket(&self) -> Result<SocketSlot<'_>, TunnelError> {
         let cap = self.config.max_sockets;
         if self.open_sockets.open.load(Ordering::SeqCst) >= cap {
-            self.with_stack(|inner| inner.reclaim(inner.now()));
+            self.with_stack(StackInner::make_room);
         }
         let claimed =
             self.open_sockets
@@ -563,7 +575,12 @@ impl Drop for SocketSlot<'_> {
 /// A socket that has been closed and is waiting for its slot to be reclaimed.
 struct Closing {
     handle: SocketHandle,
+    /// When it is given up on, unless the far side acknowledges more first.
     deadline: Instant,
+    /// When it is given up on regardless.
+    ceiling: Instant,
+    /// The octets it still had to send when last looked at.
+    unsent: usize,
     counted: bool,
 }
 
@@ -806,10 +823,12 @@ impl StackInner {
     /// abandon both. The pump reclaims it once smoltcp says it is closed, or
     /// after [`LINGER`] if the far side never answers.
     pub(crate) fn retire(&mut self, handle: SocketHandle, counted: bool) {
-        let deadline = self.now() + smoltcp::time::Duration::from_micros(LINGER.as_micros() as u64);
+        let now = self.now();
         self.closing.push(Closing {
             handle,
-            deadline,
+            deadline: now + smoltcp_duration(LINGER),
+            ceiling: now + smoltcp_duration(LINGER_CEILING),
+            unsent: self.sockets.get::<tcp::Socket>(handle).send_queue(),
             counted,
         });
         // Free when no aborter was ever made, which is the common case.
@@ -836,6 +855,16 @@ impl StackInner {
     /// Remove a socket immediately, for one that never reached a peer.
     pub(crate) fn discard(&mut self, handle: SocketHandle) {
         self.remove_socket(handle);
+    }
+
+    /// Remove a socket nobody holds any more, resetting whatever connection
+    /// it has: one a listener never handed out, a dial given up on, or a
+    /// close the far side never finished. On a stopped stack nothing is
+    /// sent. Its tokens are dropped here, as [`Self::discard`] drops them.
+    pub(crate) fn discard_reset(&mut self, handle: SocketHandle, stopped: bool) {
+        let send = self.abort_socket(handle, stopped);
+        let socket = self.sockets.remove(handle);
+        drop(self.free_reset(handle, socket, send));
     }
 
     /// Hold `token` until `handle`'s socket is removed and its buffers are
@@ -1058,30 +1087,78 @@ impl StackInner {
     /// connection's late segments, because a stack reuses a port only after
     /// every other one in the ephemeral range. Every other closing state
     /// still has something to deliver and keeps its socket until it finishes
-    /// or its [`LINGER`] runs out.
-    fn reclaim(&mut self, now: Instant) {
+    /// or its [`LINGER`] runs out. The linger starts again each time the far
+    /// side acknowledges some of what was queued, up to [`LINGER_CEILING`].
+    /// One whose linger runs out is reset, so the far side does not keep a
+    /// connection this side has let go of. A stopped stack sends nothing:
+    /// stopping aborted every socket, so each is closed here and none is
+    /// reset.
+    ///
+    /// Returns whether a slot was freed.
+    fn reclaim(&mut self, now: Instant) -> bool {
+        let mut freed = false;
         let mut index = 0;
         while index < self.closing.len() {
             let Closing {
                 handle,
-                deadline,
+                mut deadline,
+                ceiling,
+                unsent,
                 counted,
             } = self.closing[index];
-            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            // Read, not borrowed to change: a socket borrowed to change is
+            // polled again at once, and this runs after every poll.
+            let socket = self.sockets.get::<tcp::Socket>(handle);
             let finished = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
-            if !finished && now < deadline {
-                index += 1;
-                continue;
-            }
             if !finished {
-                // The far side never finished the close. Take the slot back.
-                socket.abort();
+                let queued = socket.send_queue();
+                if queued < unsent {
+                    // The far side took some more: it is still there.
+                    deadline = (now + smoltcp_duration(LINGER)).min(ceiling);
+                    let closing = &mut self.closing[index];
+                    closing.deadline = deadline;
+                    closing.unsent = queued;
+                }
+                if now < deadline {
+                    index += 1;
+                    continue;
+                }
             }
-            self.remove_socket(handle);
+            if finished {
+                self.remove_socket(handle);
+            } else {
+                // The far side never finished the close. Take the slot back.
+                self.discard_reset(handle, false);
+            }
             if counted {
                 self.open_sockets.release();
+                freed = true;
             }
             self.take_closing(index);
+        }
+        freed
+    }
+
+    /// Free a slot on a full stack for a socket about to be opened: those of
+    /// closes that have finished or run out of time, and failing that the
+    /// one that has lingered longest, which is reset. A close still waiting
+    /// on the far side does not keep a new connection out.
+    pub(crate) fn make_room(&mut self) {
+        let now = self.now();
+        if self.reclaim(now) {
+            return;
+        }
+        let oldest = self
+            .closing
+            .iter()
+            .enumerate()
+            .filter(|(_, closing)| closing.counted)
+            .min_by_key(|(_, closing)| closing.ceiling)
+            .map(|(index, _)| index);
+        if let Some(index) = oldest {
+            let closing = self.take_closing(index);
+            self.discard_reset(closing.handle, false);
+            self.open_sockets.release();
         }
     }
 }
@@ -1994,13 +2071,6 @@ mod resource_tests {
             });
             slot.keep();
         }
-        assert!(matches!(
-            shared.claim_socket(),
-            Err(TunnelError::AtCapacity {
-                open: DEFAULT_MAX_SOCKETS,
-                ..
-            })
-        ));
         shared.peek_stack(|inner| {
             assert_eq!(
                 inner.sockets.iter().count(),
@@ -2009,12 +2079,54 @@ mod resource_tests {
             );
             inner.reclaim(inner.now());
             assert_eq!(inner.closing.len(), DEFAULT_MAX_SOCKETS);
+        });
+        assert_eq!(
+            shared.open_sockets.open.load(Ordering::SeqCst),
+            DEFAULT_MAX_SOCKETS
+        );
+        // A new socket on the full stack takes the place of one close still
+        // waiting, and only one.
+        let slot = shared.claim_socket().unwrap();
+        shared.peek_stack(|inner| {
+            assert_eq!(inner.closing.len(), DEFAULT_MAX_SOCKETS - 1);
+            assert_eq!(inner.sockets.iter().count(), DEFAULT_MAX_SOCKETS);
+        });
+        assert_eq!(
+            shared.open_sockets.open.load(Ordering::SeqCst),
+            DEFAULT_MAX_SOCKETS
+        );
+        drop(slot);
+        shared.peek_stack(|inner| {
             inner.reclaim(inner.now() + smoltcp::time::Duration::from_secs(11));
             assert!(inner.closing.is_empty());
             assert_eq!(inner.sockets.iter().count(), 1);
         });
         assert_eq!(shared.open_sockets.open.load(Ordering::SeqCst), 0);
         assert!(shared.claim_socket().is_ok());
+    }
+
+    /// A full stack whose sockets are all in use is full: only a close
+    /// still waiting gives its slot up.
+    #[tokio::test]
+    async fn a_full_stack_gives_up_no_socket_in_use() {
+        let stack = isolated_stack();
+        let shared = &stack.shared;
+        let slots: Vec<_> = (0..DEFAULT_MAX_SOCKETS)
+            .map(|_| shared.claim_socket().unwrap())
+            .collect();
+        let sockets = shared.peek_stack(|inner| inner.sockets.iter().count());
+        assert!(matches!(
+            shared.claim_socket(),
+            Err(TunnelError::AtCapacity {
+                open: DEFAULT_MAX_SOCKETS,
+                ..
+            })
+        ));
+        assert_eq!(
+            shared.peek_stack(|inner| inner.sockets.iter().count()),
+            sockets
+        );
+        drop(slots);
     }
 
     /// A token whose drop is seen through the count of its clones.
@@ -3640,6 +3752,183 @@ mod link_tests {
             .read(&mut [0u8; 16])
             .await
             .expect_err("a reset, not the end of the stream");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// A dropped stream whose close the far side never answers is reset when
+    /// its linger runs out. The far side, waiting to read with nothing of
+    /// its own to send, sees the connection end rather than holding it for
+    /// good.
+    #[tokio::test(start_paused = true)]
+    async fn a_linger_that_runs_out_resets_the_far_side() {
+        let pair = paused_pair();
+        let sockets_before = socket_count(&pair.near);
+        let mut listener = pair.far.listen(PORT, 1).unwrap();
+        let (accepted, dialled) = tokio::join!(listener.accept(), dial(&pair));
+        let mut accepted = accepted.unwrap();
+        let drops = Drops::default();
+        dialled.hold_until_freed(drops.token());
+
+        // Nothing of the close reaches the far side.
+        pair.cuts[0].store(true, Ordering::SeqCst);
+        drop(dialled);
+        // The paused clock moves only once every task is idle, so the wire
+        // has taken the FIN and dropped it; the next is a second away.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        pair.cuts[0].store(false, Ordering::SeqCst);
+
+        pair.near.shared.with_stack(|inner| {
+            assert_eq!(inner.closing.len(), 1, "still lingering");
+            let deadline = inner.closing[0].deadline;
+            inner.reclaim(deadline);
+        });
+        assert_eq!(drops.count(), 1);
+        assert_eq!(socket_count(&pair.near), sockets_before);
+        assert_eq!(open_slots(&pair.near), 0);
+        no_trace_left(&pair.near);
+
+        let error = accepted
+            .read(&mut [0u8; 16])
+            .await
+            .expect_err("a reset, not a connection held for good");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// A close still waiting on the far side leaves the stack asleep until
+    /// its next timer; it does not ask to be polled again at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_lingering_close_lets_the_stack_sleep() {
+        let pair = paused_pair();
+        let mut listener = pair.far.listen(PORT, 1).unwrap();
+        let (accepted, dialled) = tokio::join!(listener.accept(), dial(&pair));
+        let _accepted = accepted.unwrap();
+        pair.cuts[0].store(true, Ordering::SeqCst);
+        drop(dialled);
+
+        let delay = pair.near.shared.with_stack(|inner| {
+            // The first poll sends the FIN, if the pump has not yet.
+            inner.poll();
+            assert_eq!(inner.closing.len(), 1, "still lingering");
+            inner.poll()
+        });
+        assert!(
+            delay.is_some_and(|delay| !delay.is_zero()),
+            "asked to be polled after {delay:?}"
+        );
+    }
+
+    /// A closed stream with more queued than the far side has taken, sent
+    /// off down a connection with a slow reader at its end: the stream it
+    /// was dropped from, the far side's window full, and the clock moved.
+    async fn dropped_with_a_backlog(pair: &Pair) -> (WgTcpStream, usize) {
+        let mut listener = pair.far.listen(PORT, 1).unwrap();
+        let (accepted, dialled) = tokio::join!(listener.accept(), dial(pair));
+        let mut dialled = dialled;
+        // More than the far side's buffer holds: the rest waits in ours.
+        let sent = TUNED_TCP_BUFFER_BYTES + TUNED_TCP_BUFFER_BYTES / 2;
+        dialled.write_all(&vec![7u8; sent]).await.unwrap();
+        drop(dialled);
+        (accepted.unwrap(), sent)
+    }
+
+    fn linger_ends(stack: &WgStack) -> Option<Instant> {
+        stack
+            .shared
+            .peek_stack(|inner| inner.closing.first().map(|closing| closing.deadline))
+    }
+
+    /// Move the clock to just short of the linger's end, have the far side
+    /// read `bytes`, and wait until the near side has seen more of its
+    /// backlog acknowledged and put its linger off.
+    async fn read_late(pair: &Pair, accepted: &mut WgTcpStream, bytes: usize) {
+        let before = linger_ends(&pair.near);
+        tokio::time::advance(LINGER - Duration::from_secs(1)).await;
+        accepted.read_exact(&mut vec![0u8; bytes]).await.unwrap();
+        while linger_ends(&pair.near) == before {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A dropped stream whose far side is still taking what was queued is
+    /// not cut off when the linger would have run out: the far side reads
+    /// every byte and then the end of the stream.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_still_being_acknowledged_outlives_the_linger() {
+        let pair = paused_pair();
+        let (mut accepted, sent) = dropped_with_a_backlog(&pair).await;
+        let first = TUNED_TCP_BUFFER_BYTES / 2;
+        read_late(&pair, &mut accepted, first).await;
+        // Past where the linger first stood.
+        tokio::time::advance(LINGER - Duration::from_secs(1)).await;
+
+        let mut rest = Vec::new();
+        accepted.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(first + rest.len(), sent);
+        assert!(rest.iter().all(|byte| *byte == 7));
+    }
+
+    /// A far side that takes what was queued a little at a time does not
+    /// hold the slot for good: at the ceiling the close is given up on and
+    /// reset, whatever is still queued.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_acknowledged_slowly_ends_at_the_ceiling() {
+        let pair = paused_pair();
+        let (mut accepted, _) = dropped_with_a_backlog(&pair).await;
+        let ceiling = pair
+            .near
+            .shared
+            .peek_stack(|inner| inner.closing[0].ceiling);
+        // Six reads nine seconds apart: the last puts the linger off to the
+        // ceiling and no further.
+        for _ in 0..6 {
+            read_late(&pair, &mut accepted, 64 * 1024).await;
+        }
+        assert_eq!(linger_ends(&pair.near), Some(ceiling));
+        pair.near.shared.peek_stack(|inner| {
+            let unsent = inner.closing[0].unsent;
+            assert!(unsent > 0, "still something queued");
+        });
+
+        tokio::time::advance(LINGER).await;
+        while linger_ends(&pair.near).is_some() {
+            tokio::task::yield_now().await;
+        }
+        let error = accepted
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect_err("a reset, not the end of the stream");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// A listener dropped while holding a connection nobody accepted resets
+    /// it: the dialler, waiting to read, sees the connection end.
+    #[tokio::test]
+    async fn a_dropped_listener_resets_a_connection_nobody_accepted() {
+        let pair = pair();
+        let listener = pair.far.listen(PORT, 1).unwrap();
+        let mut dialled = dial(&pair).await;
+        let established = |stack: &WgStack| {
+            stack.shared.peek_stack(|inner| {
+                inner.sockets.iter().any(|(_, socket)| match socket {
+                    smoltcp::socket::Socket::Tcp(socket) => {
+                        socket.state() == tcp::State::Established
+                    }
+                    _ => false,
+                })
+            })
+        };
+        while !established(&pair.far) {
+            tokio::task::yield_now().await;
+        }
+
+        drop(listener);
+        assert_eq!(socket_count(&pair.far), 0);
+        assert_eq!(open_slots(&pair.far), 0);
+
+        let error = dialled
+            .read(&mut [0u8; 16])
+            .await
+            .expect_err("a reset, not a connection held for good");
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     }
 

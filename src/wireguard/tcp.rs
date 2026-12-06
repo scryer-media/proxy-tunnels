@@ -306,10 +306,8 @@ impl WgTcpStream {
                 })
             }
             Err(_) => {
-                shared.with_stack(|stack| {
-                    stack.sockets_mut().get_mut::<tcp::Socket>(handle).abort();
-                    stack.discard(handle);
-                });
+                // An answer may have arrived as the time ran out: reset it.
+                shared.with_stack(|stack| stack.discard_reset(handle, shared.is_stopped()));
                 Err(TunnelError::Dial {
                     host: remote.ip().to_string(),
                     port: remote.port(),
@@ -358,7 +356,8 @@ impl WgTcpStream {
     /// - a close that finished, or a linger that ran out: on the tunnel's
     ///   engine thread, with the tunnel's stack lock held;
     /// - a task opening a socket on a full tunnel, which frees finished
-    ///   closes first: on that task's thread, with the lock held;
+    ///   closes first, or failing that the close that has lingered longest:
+    ///   on that task's thread, with the lock held;
     /// - the tunnel stopping, or a stream dropped after it stopped: on the
     ///   thread that stops it or drops the stream, with the lock held;
     /// - the stack itself being dropped: on the thread that drops the last
@@ -438,7 +437,9 @@ struct PendingConnect {
 impl Drop for PendingConnect {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            self.shared.with_stack(|stack| stack.discard(handle));
+            let shared = &self.shared;
+            // An answer may have arrived just before the dial was dropped.
+            shared.with_stack(|stack| stack.discard_reset(handle, shared.is_stopped()));
         }
     }
 }
@@ -842,10 +843,12 @@ impl Drop for WgTcpListener {
         let handles = std::mem::take(&mut self.listening);
         let released = handles.len();
         let port = self.local.port();
-        self.shared.with_stack(|stack| {
+        let shared = &self.shared;
+        shared.with_stack(|stack| {
+            // A connection that opened and was never accepted is reset, so
+            // its dialler does not keep it.
             for handle in handles {
-                stack.sockets_mut().get_mut::<tcp::Socket>(handle).abort();
-                stack.discard(handle);
+                stack.discard_reset(handle, shared.is_stopped());
             }
             stack.release_listen_port(port);
         });
