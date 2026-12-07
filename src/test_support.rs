@@ -184,6 +184,13 @@ pub struct SshServerOptions {
     /// and never answers, as sshd does while its own connect to a silent
     /// destination is still pending. The rest of the session carries on.
     pub withhold_channel_open: Option<(String, u16)>,
+    /// The version string the double announces. `None` announces russh's.
+    pub server_ident: Option<String>,
+    /// When set, `exec` runs nothing: a command line listed here is answered
+    /// with its text on standard output, any other with no output, and both
+    /// exit with status 0. For a server whose shell this machine does not
+    /// have. Takes precedence over `allow_exec`.
+    pub scripted_exec: Option<Vec<(String, String)>>,
 }
 
 impl Default for SshServerOptions {
@@ -200,6 +207,8 @@ impl Default for SshServerOptions {
             allow_remote_forwarding: false,
             close_kills_command: true,
             withhold_channel_open: None,
+            server_ident: None,
+            scripted_exec: None,
         }
     }
 }
@@ -383,7 +392,7 @@ impl SshServerDouble {
                 }
             }
         };
-        let config = Arc::new(server::Config {
+        let mut config = server::Config {
             keys: host_keys,
             preferred,
             // Tests must not pay russh's constant-time rejection delay.
@@ -391,7 +400,11 @@ impl SshServerDouble {
             auth_rejection_time_initial: Some(std::time::Duration::from_millis(1)),
             inactivity_timeout: Some(std::time::Duration::from_secs(60)),
             ..server::Config::default()
-        });
+        };
+        if let Some(ident) = &options.server_ident {
+            config.server_id = russh::SshId::Standard(ident.clone().into());
+        }
+        let config = Arc::new(config);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -788,6 +801,26 @@ impl server::Handler for DoubleHandler {
         self.remote
             .record(|records| records.exec_commands.push(command.clone()));
         let opened = self.sessions.remove(&channel);
+        if let Some(script) = &self.options.scripted_exec {
+            let Some(opened) = opened else {
+                session.channel_failure(channel)?;
+                return Ok(());
+            };
+            let answer = script
+                .iter()
+                .find(|(line, _)| *line == command)
+                .map(|(_, answer)| answer.clone())
+                .unwrap_or_default();
+            session.channel_success(channel)?;
+            tokio::spawn(async move {
+                let (_read, write) = opened.split();
+                let _ = write.data(std::io::Cursor::new(answer.into_bytes())).await;
+                let _ = write.exit_status(0).await;
+                let _ = write.eof().await;
+                let _ = write.close().await;
+            });
+            return Ok(());
+        }
         #[cfg(unix)]
         if self.options.allow_exec
             && let Some(opened) = opened

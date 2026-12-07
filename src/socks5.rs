@@ -425,11 +425,6 @@ impl Socks5Front {
         if request[2] != 0 {
             return Err(Socks5Failure::Protocol("invalid reserved byte"));
         }
-        if request[1] != CMD_CONNECT {
-            let _ = reply(stream, REPLY_COMMAND_NOT_SUPPORTED).await;
-            return Err(Socks5Failure::Protocol("only CONNECT is supported"));
-        }
-
         let host = match request[3] {
             ATYP_IPV4 => {
                 let mut octets = [0u8; 4];
@@ -466,6 +461,13 @@ impl Socks5Front {
 
         let mut port = [0u8; 2];
         stream.read_exact(&mut port).await?;
+        // Refused only now that the whole request is read: a socket closed
+        // with bytes still unread is reset, and a reset can reach the client
+        // before the reply does.
+        if request[1] != CMD_CONNECT {
+            let _ = reply(stream, REPLY_COMMAND_NOT_SUPPORTED).await;
+            return Err(Socks5Failure::Protocol("only CONNECT is supported"));
+        }
         Ok((host, u16::from_be_bytes(port)))
     }
 }

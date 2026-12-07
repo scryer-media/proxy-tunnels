@@ -9,23 +9,28 @@
 //!
 //! [`SshTunnelProvider::exec`] takes an argument vector, never a shell
 //! string. SSH can only carry a command line, which the server hands to the
-//! account's login shell, so the vector is quoted here for a POSIX shell:
-//! every argument is wrapped in single quotes, an embedded `'` becomes
-//! `'\''`, and the line starts with `exec` so the shell is replaced by the
-//! program and a signal reaches the program itself. The login shell must be
-//! POSIX-compatible (`sh`, `bash`, `dash`, `zsh`, `ksh`); `fish` and `csh`
-//! quote differently.
+//! account's shell, so the vector is quoted here for that shell.
+//!
+//! For a POSIX shell every argument is wrapped in single quotes, an embedded
+//! `'` becomes `'\''`, and the line starts with `exec` so the shell is
+//! replaced by the program and a signal reaches the program itself. The
+//! shell must be POSIX-compatible (`sh`, `bash`, `dash`, `zsh`, `ksh`);
+//! `fish` and `csh` quote differently.
+//!
+//! A server whose version string names Windows is asked once which shell it
+//! runs ([`SHELL_PROBE`]). For `cmd.exe`, the default there, the line is
+//! built by [`windows_cmd_command_line`]. PowerShell as the default shell is
+//! refused. A server that does not name Windows is never asked and gets the
+//! POSIX line.
 //!
 //! ## Flow control
 //!
 //! Standard output and standard error each arrive through a short queue of
 //! the buffers russh received. A reader that falls behind fills its queue,
-//! then russh's per-channel buffer, and russh then stops reading the
-//! connection until the reader catches up. Memory stays bounded, but the
-//! stall is per connection: every channel on the session waits for the
-//! slowest reader. Read standard output and standard error from separate
-//! tasks, and do not make a reader wait on another channel of the same
-//! provider, or the two can wait on each other.
+//! then what the server may send for that channel waits within the channel
+//! window. Memory stays bounded and the other channels on the session carry
+//! on. Read standard output and standard error from separate tasks: one
+//! left unread holds back the other.
 //!
 //! [`SshTunnelProvider::exec`]: super::SshTunnelProvider::exec
 //! [`SshTunnelProvider`]: super::SshTunnelProvider
@@ -78,6 +83,114 @@ pub(crate) fn posix_command_line<S: AsRef<str>>(argv: &[S]) -> Result<String, Tu
         line.push_str(" '");
         line.push_str(&argument.replace('\'', r"'\''"));
         line.push('\'');
+    }
+    Ok(line)
+}
+
+/// The shell an SSH server hands a command line to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RemoteShell {
+    /// A POSIX shell (`sh`, `bash`, `dash`, `zsh`, `ksh`).
+    Posix,
+    /// `cmd.exe`, the default shell of OpenSSH for Windows.
+    WindowsCmd,
+    /// PowerShell set as the default shell of a Windows server.
+    PowerShell,
+}
+
+/// Whether an SSH server's version string names a Windows server.
+pub(super) fn ident_is_windows(ident: &str) -> bool {
+    let ident = ident.to_ascii_lowercase();
+    ident.contains("windows") || ident.contains("winsshd")
+}
+
+/// A line each shell answers differently, with nothing to quote.
+///
+/// A POSIX shell expands `$SHELL` and `$PSEdition` and leaves `%COMSPEC%`.
+/// `cmd.exe` expands `%COMSPEC%` and leaves both `$` names. PowerShell
+/// expands both `$` names, `$SHELL` to nothing and `$PSEdition` to its
+/// edition, and leaves `%COMSPEC%`.
+pub(super) const SHELL_PROBE: &str = r#"echo "$SHELL|%COMSPEC%|$PSEdition""#;
+
+/// How much of the probe's answer is read.
+pub(super) const SHELL_PROBE_ANSWER_MAX: u64 = 4096;
+
+/// The shell that gave `answer` to [`SHELL_PROBE`].
+pub(super) fn shell_from_probe(answer: &str) -> RemoteShell {
+    let answer = answer.trim().trim_matches('"');
+    if answer.contains("$SHELL") {
+        return RemoteShell::WindowsCmd;
+    }
+    match answer.rsplit_once("%COMSPEC%|") {
+        Some((_, edition)) if !edition.trim().is_empty() => RemoteShell::PowerShell,
+        _ => RemoteShell::Posix,
+    }
+}
+
+/// Quote `argv` as one `cmd.exe` command line that runs it unchanged.
+///
+/// Two parsers read the line. `cmd.exe` reads it first, so every character
+/// it gives a meaning to is escaped with `^`, the quotes included: `cmd.exe`
+/// then never sees a quoted run, inside which `^` would not escape. The
+/// program reads what is left by the Microsoft C runtime's rules, so each
+/// argument is wrapped in double quotes, an embedded `"` becomes `\"`, and
+/// a run of backslashes before a quote is doubled.
+///
+/// An empty vector, a program name holding a `"`, and an argument holding a
+/// NUL byte, a carriage return or a line feed cannot be carried on a
+/// `cmd.exe` line and are refused.
+pub(crate) fn windows_cmd_command_line<S: AsRef<str>>(argv: &[S]) -> Result<String, TunnelError> {
+    if argv.is_empty() {
+        return Err(TunnelError::Configuration(
+            "a remote command needs at least a program name".to_string(),
+        ));
+    }
+    if argv[0].as_ref().contains('"') {
+        return Err(TunnelError::Configuration(
+            "a remote program name cannot contain a double quote on a Windows server".to_string(),
+        ));
+    }
+    let mut line = String::new();
+    for argument in argv {
+        let argument = argument.as_ref();
+        if argument.contains(['\0', '\r', '\n']) {
+            return Err(TunnelError::Configuration(
+                "a remote command argument cannot contain a NUL byte or a line break on a Windows server"
+                    .to_string(),
+            ));
+        }
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0;
+        for character in argument.chars() {
+            match character {
+                '\\' => backslashes += 1,
+                '"' => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    quoted.push('"');
+                    backslashes = 0;
+                }
+                other => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes));
+                    quoted.push(other);
+                    backslashes = 0;
+                }
+            }
+        }
+        quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+        quoted.push('"');
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        for character in quoted.chars() {
+            if matches!(
+                character,
+                '(' | ')' | '%' | '!' | '^' | '"' | '<' | '>' | '&' | '|'
+            ) {
+                line.push('^');
+            }
+            line.push(character);
+        }
     }
     Ok(line)
 }
@@ -313,7 +426,9 @@ impl RemoteCommand {
     /// Ask the server to end the command: send `TERM`, then close the
     /// channel. A server that ignores the signal request leaves the command
     /// running after the close unless the command itself exits when its
-    /// input or output ends.
+    /// input or output ends. OpenSSH for Windows is such a server: a command
+    /// there ends only by itself, so run one that stops when its input ends
+    /// or its output can no longer be written.
     ///
     /// Once the channel is closed nothing more arrives on it: [`wait`]
     /// reports the exit only if it came before the close, and
@@ -681,6 +796,78 @@ impl Drop for RemoteForward {
 mod tests {
     use super::*;
 
+    fn cmd_line(argv: &[&str]) -> String {
+        windows_cmd_command_line(argv).unwrap()
+    }
+
+    #[test]
+    fn a_cmd_line_quotes_each_argument_and_escapes_the_quotes() {
+        assert_eq!(
+            cmd_line(&["ffmpeg", "-i", r"C:\a b\in.mkv"]),
+            r#"^"ffmpeg^" ^"-i^" ^"C:\a b\in.mkv^""#
+        );
+        assert_eq!(cmd_line(&["p", ""]), r#"^"p^" ^"^""#);
+    }
+
+    #[test]
+    fn a_cmd_line_escapes_what_cmd_gives_a_meaning_to() {
+        assert_eq!(
+            cmd_line(&["p", "a&b|c<d>e(f)g^h%i%j!k"]),
+            r#"^"p^" ^"a^&b^|c^<d^>e^(f^)g^^h^%i^%j^!k^""#
+        );
+    }
+
+    #[test]
+    fn a_cmd_line_doubles_backslashes_only_before_a_quote() {
+        assert_eq!(cmd_line(&["p", r"a\b"]), r#"^"p^" ^"a\b^""#);
+        assert_eq!(cmd_line(&["p", r"dir\"]), r#"^"p^" ^"dir\\^""#);
+        assert_eq!(cmd_line(&["p", r#"a"b"#]), r#"^"p^" ^"a\^"b^""#);
+        assert_eq!(cmd_line(&["p", r#"a\"b"#]), r#"^"p^" ^"a\\\^"b^""#);
+    }
+
+    #[test]
+    fn a_cmd_line_refuses_what_it_cannot_carry() {
+        let refused = |argv: &[&str]| {
+            matches!(
+                windows_cmd_command_line(argv),
+                Err(TunnelError::Configuration(_))
+            )
+        };
+        assert!(refused(&[]));
+        assert!(refused(&[r#"pro"gram"#]));
+        assert!(refused(&["p", "a\nb"]));
+        assert!(refused(&["p", "a\rb"]));
+        assert!(refused(&["p", "a\0b"]));
+    }
+
+    #[test]
+    fn the_probe_answer_names_the_shell() {
+        assert_eq!(
+            shell_from_probe("\"$SHELL|C:\\WINDOWS\\system32\\cmd.exe|$PSEdition\"\r\n"),
+            RemoteShell::WindowsCmd
+        );
+        assert_eq!(
+            shell_from_probe("|%COMSPEC%|Desktop\r\n"),
+            RemoteShell::PowerShell
+        );
+        assert_eq!(
+            shell_from_probe("|%COMSPEC%|Core\n"),
+            RemoteShell::PowerShell
+        );
+        assert_eq!(
+            shell_from_probe("/bin/bash|%COMSPEC%|\n"),
+            RemoteShell::Posix
+        );
+        assert_eq!(shell_from_probe(""), RemoteShell::Posix);
+    }
+
+    #[test]
+    fn only_a_windows_version_string_is_a_windows_server() {
+        assert!(ident_is_windows("SSH-2.0-OpenSSH_for_Windows_9.5"));
+        assert!(!ident_is_windows("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13"));
+        assert!(!ident_is_windows("SSH-2.0-russh_0.66.0"));
+    }
+
     #[test]
     fn every_argument_is_single_quoted_behind_exec() {
         assert_eq!(
@@ -750,6 +937,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     pub(crate) fn hostile_arguments() -> Vec<&'static str> {
         vec![
             "plain",
@@ -780,11 +968,101 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     pub(crate) fn expected_printf_output(arguments: &[&str]) -> String {
         arguments
             .iter()
             .map(|argument| format!("[{argument}]\n"))
             .collect()
+    }
+}
+
+/// The command line a Windows server receives, against the in-process SSH
+/// server double with scripted answers, so they run on every platform.
+#[cfg(test)]
+mod windows_server_tests {
+    use super::*;
+    use crate::provider::NoopTunnelObserver;
+    use crate::ssh::SshTunnelProvider;
+    use crate::test_support::{SshServerDouble, SshServerOptions, spec_for};
+
+    const WINDOWS_IDENT: &str = "SSH-2.0-OpenSSH_for_Windows_9.5";
+    /// What `cmd.exe` answered the probe with on OpenSSH for Windows 9.5.
+    const CMD_ANSWER: &str = "\"$SHELL|C:\\WINDOWS\\system32\\cmd.exe|$PSEdition\"\r\n";
+
+    async fn start(
+        ident: Option<&str>,
+        probe_answer: &str,
+    ) -> (SshServerDouble, SshTunnelProvider) {
+        let server = SshServerDouble::start(SshServerOptions {
+            server_ident: ident.map(str::to_string),
+            scripted_exec: Some(vec![(SHELL_PROBE.to_string(), probe_answer.to_string())]),
+            ..SshServerOptions::default()
+        })
+        .await;
+        let provider = SshTunnelProvider::new(
+            spec_for("ssh-windows", &server.host(), server.port()),
+            Arc::new(NoopTunnelObserver),
+        );
+        (server, provider)
+    }
+
+    async fn run(provider: &SshTunnelProvider, argv: &[&str]) {
+        let mut command = provider.exec(argv).await.expect("the command starts");
+        assert_eq!(command.wait().await, Ok(RemoteExit::Status(0)));
+    }
+
+    #[tokio::test]
+    async fn a_windows_server_running_cmd_receives_a_cmd_line() {
+        let (server, provider) = start(Some(WINDOWS_IDENT), CMD_ANSWER).await;
+        let argv = ["ffmpeg", "-i", r"C:\media\a b.mkv", "-vf", "scale=1280:-2"];
+        run(&provider, &argv).await;
+        run(&provider, &argv).await;
+        assert_eq!(provider.remote_shell().await, Ok(RemoteShell::WindowsCmd));
+        let line = windows_cmd_command_line(&argv).unwrap();
+        // The server is asked once, before the first command only.
+        assert_eq!(
+            server.remote_records().exec_commands,
+            vec![SHELL_PROBE.to_string(), line.clone(), line]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_name_windows_is_not_asked() {
+        let (server, provider) = start(None, CMD_ANSWER).await;
+        run(&provider, &["ffmpeg", "-version"]).await;
+        assert_eq!(provider.remote_shell().await, Ok(RemoteShell::Posix));
+        assert_eq!(
+            server.remote_records().exec_commands,
+            vec!["exec 'ffmpeg' '-version'".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_windows_server_running_a_posix_shell_receives_a_posix_line() {
+        let (server, provider) = start(Some(WINDOWS_IDENT), "/usr/bin/bash|%COMSPEC%|\n").await;
+        run(&provider, &["ffmpeg", "-version"]).await;
+        assert_eq!(
+            server.remote_records().exec_commands,
+            vec![
+                SHELL_PROBE.to_string(),
+                "exec 'ffmpeg' '-version'".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_windows_server_running_powershell_is_refused_before_any_command() {
+        let (server, provider) = start(Some(WINDOWS_IDENT), "|%COMSPEC%|Desktop\r\n").await;
+        let refused = provider.exec(&["ffmpeg", "-version"]).await;
+        assert!(
+            matches!(refused, Err(TunnelError::Configuration(_))),
+            "PowerShell is refused"
+        );
+        assert_eq!(
+            server.remote_records().exec_commands,
+            vec![SHELL_PROBE.to_string()]
+        );
     }
 }
 
