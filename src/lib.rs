@@ -63,8 +63,9 @@ pub use provider::{
 pub use registry::{TunnelFront, TunnelRegistry};
 pub use socks5::Socks5Credentials;
 pub use ssh::{
-    ForwardedConnection, RemoteCommand, RemoteExit, RemoteForward, RemoteOutput, RemoteSignal,
-    RemoteStdin, SshTunnelProvider, TunnelHandshake, tunnel_error_of, validate_private_key,
+    ForwardedConnection, RemoteCommand, RemoteExit, RemoteForward, RemoteOutput, RemoteShell,
+    RemoteSignal, RemoteStdin, SshTunnelProvider, TunnelHandshake, tunnel_error_of,
+    validate_private_key,
 };
 pub use wireguard::{
     BringUpScope, BringUpWork, DEFAULT_MAX_SOCKETS, DEFAULT_WIREGUARD_KEEPALIVE,

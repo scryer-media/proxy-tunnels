@@ -55,8 +55,8 @@ use crate::provider::{
 mod remote;
 
 pub use remote::{
-    ForwardedConnection, RemoteCommand, RemoteExit, RemoteForward, RemoteOutput, RemoteSignal,
-    RemoteStdin, tunnel_error_of,
+    ForwardedConnection, RemoteCommand, RemoteExit, RemoteForward, RemoteOutput, RemoteShell,
+    RemoteSignal, RemoteStdin, tunnel_error_of,
 };
 
 /// One authenticated SSH connection and what its handler shares with the
@@ -127,6 +127,10 @@ pub struct SshTunnelProvider {
     negotiated_kex: Arc<Mutex<Option<String>>>,
     /// The host-key algorithm the latest handshake or rekey settled on.
     negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
+    /// The version string the server sent on the latest handshake.
+    server_ident: Arc<Mutex<Option<String>>>,
+    /// The shell the server runs commands with, once a command needed it.
+    remote_shell: tokio::sync::Mutex<Option<RemoteShell>>,
     session: tokio::sync::Mutex<Option<Arc<SshSession>>>,
     closed: std::sync::atomic::AtomicBool,
 }
@@ -144,6 +148,8 @@ impl SshTunnelProvider {
             host_key: Arc::new(Mutex::new(HostKeyState::default())),
             negotiated_kex: Arc::new(Mutex::new(None)),
             negotiated_host_key: Arc::new(Mutex::new(None)),
+            server_ident: Arc::new(Mutex::new(None)),
+            remote_shell: tokio::sync::Mutex::new(None),
             session: tokio::sync::Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -362,6 +368,7 @@ impl SshTunnelProvider {
             presented_algorithm: Arc::clone(presented_algorithm),
             negotiated_kex: Arc::clone(&self.negotiated_kex),
             negotiated_host_key: Arc::clone(&self.negotiated_host_key),
+            server_ident: Arc::clone(&self.server_ident),
             forwards: Arc::clone(&forwards),
             _alive: alive_tx,
         };
@@ -538,12 +545,18 @@ impl SshTunnelProvider {
     /// Run a program on the SSH server, on this provider's session.
     ///
     /// `argv` is the program and its arguments. SSH carries only a command
-    /// line, which the server hands to the account's login shell, so each
-    /// argument is single-quoted for a POSIX shell (`'` becomes `'\''`) and
-    /// the line starts with `exec`, so the program replaces the shell and
-    /// receives signals itself. No argument is ever interpreted by the
-    /// shell. The login shell must be POSIX-compatible; `fish` and `csh`
-    /// quote differently.
+    /// line, which the server hands to the account's shell, so the vector
+    /// is quoted for that shell (see [`SshTunnelProvider::remote_shell`]).
+    /// No argument is ever interpreted by the shell.
+    ///
+    /// For a POSIX shell each argument is single-quoted (`'` becomes
+    /// `'\''`) and the line starts with `exec`, so the program replaces the
+    /// shell and receives signals itself; `fish` and `csh` quote
+    /// differently. For `cmd.exe` on a Windows server each argument is
+    /// quoted for the program and escaped for `cmd.exe`; a line break in an
+    /// argument is refused there, and the server takes no signal requests.
+    /// PowerShell as a Windows server's default shell is refused with
+    /// [`TunnelError::Configuration`].
     ///
     /// Output arrives through short queues. A reader that falls behind
     /// holds back its own command only: what the server sends for it waits,
@@ -556,12 +569,78 @@ impl SshTunnelProvider {
     /// the channel instead of answering, and [`TunnelError::ConnectionLost`]
     /// when the connection is gone even after one reconnect.
     pub async fn exec<S: AsRef<str>>(&self, argv: &[S]) -> Result<RemoteCommand, TunnelError> {
-        let command = remote::posix_command_line(argv)?;
+        let command = match self.remote_shell().await? {
+            RemoteShell::Posix => remote::posix_command_line(argv)?,
+            RemoteShell::WindowsCmd => remote::windows_cmd_command_line(argv)?,
+            RemoteShell::PowerShell => {
+                return Err(TunnelError::Configuration(format!(
+                    "the SSH server at {}:{} runs commands with PowerShell, which remote commands do not support; set its default shell to cmd.exe",
+                    self.spec.host, self.spec.port
+                )));
+            }
+        };
         self.on_session(|session| {
             let command = command.as_str();
             async move { self.open_command(&session, command).await }
         })
         .await
+    }
+
+    /// The shell this server runs a command line with.
+    ///
+    /// A server whose version string does not name Windows is taken to run
+    /// a POSIX shell and is asked nothing. A Windows server is asked once,
+    /// with a command that `cmd.exe`, PowerShell and a POSIX shell each
+    /// answer differently; the answer is kept for this provider's life.
+    pub async fn remote_shell(&self) -> Result<RemoteShell, TunnelError> {
+        let mut known = self.remote_shell.lock().await;
+        if let Some(shell) = *known {
+            return Ok(shell);
+        }
+        self.session().await?;
+        let windows = self
+            .server_ident
+            .lock()
+            .expect("server ident")
+            .as_deref()
+            .is_some_and(remote::ident_is_windows);
+        let shell = if windows {
+            self.probe_shell().await?
+        } else {
+            RemoteShell::Posix
+        };
+        *known = Some(shell);
+        Ok(shell)
+    }
+
+    async fn probe_shell(&self) -> Result<RemoteShell, TunnelError> {
+        use tokio::io::AsyncReadExt;
+
+        let mut command = self
+            .on_session(
+                |session| async move { self.open_command(&session, remote::SHELL_PROBE).await },
+            )
+            .await?;
+        drop(command.stdin.take());
+        drop(command.stderr.take());
+        let stdout = command.stdout.take().expect("a new command has its stdout");
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(
+            self.spec.request_timeout,
+            stdout
+                .take(remote::SHELL_PROBE_ANSWER_MAX)
+                .read_to_end(&mut answer),
+        )
+        .await;
+        match read {
+            Ok(Ok(_)) => Ok(remote::shell_from_probe(&String::from_utf8_lossy(&answer))),
+            Ok(Err(error)) => Err(tunnel_error_of(&error)
+                .cloned()
+                .unwrap_or_else(|| self.remote_endpoint().connection_lost(error.to_string()))),
+            Err(_) => Err(self
+                .remote_endpoint()
+                .connection_lost("the server did not answer the shell probe in time")),
+        }
     }
 
     async fn open_command(
@@ -791,6 +870,8 @@ struct SshClientHandler {
     negotiated_kex: Arc<Mutex<Option<String>>>,
     /// Where each completed key exchange records the host-key algorithm.
     negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
+    /// Where each completed key exchange records the server's version string.
+    server_ident: Arc<Mutex<Option<String>>>,
     /// This connection's remote forwards, by listening address and port.
     forwards: Arc<remote::ForwardTable>,
     /// Never sent on: russh drops the handler when the connection's session
@@ -842,8 +923,10 @@ impl client::Handler for SshClientHandler {
         &mut self,
         _shared_secret: Option<&[u8]>,
         names: &russh::Names,
-        _session: &mut client::Session,
+        session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        *self.server_ident.lock().expect("server ident") =
+            Some(String::from_utf8_lossy(session.remote_sshid()).into_owned());
         let kex = names.kex.as_ref();
         tracing::debug!(
             host = self.host.as_str(),
@@ -1709,6 +1792,7 @@ mod tests {
             presented_algorithm: Arc::new(Mutex::new(None)),
             negotiated_kex: Arc::new(Mutex::new(None)),
             negotiated_host_key: Arc::new(Mutex::new(None)),
+            server_ident: Arc::new(Mutex::new(None)),
             forwards: Arc::default(),
             _alive: watch::channel(()).0,
         };
