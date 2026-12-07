@@ -180,6 +180,10 @@ pub struct SshServerOptions {
     /// and stderr and sends it no signal, so the process runs on until it
     /// ends by itself. Its outcome is recorded when it does.
     pub close_kills_command: bool,
+    /// A `direct-tcpip` destination whose channel open the double records
+    /// and never answers, as sshd does while its own connect to a silent
+    /// destination is still pending. The rest of the session carries on.
+    pub withhold_channel_open: Option<(String, u16)>,
 }
 
 impl Default for SshServerOptions {
@@ -195,6 +199,7 @@ impl Default for SshServerOptions {
             allow_exec: false,
             allow_remote_forwarding: false,
             close_kills_command: true,
+            withhold_channel_open: None,
         }
     }
 }
@@ -251,12 +256,78 @@ impl RemoteLog {
 /// A running in-process SSH server.
 pub struct SshServerDouble {
     addr: SocketAddr,
+    acceptor: Arc<Acceptor>,
+}
+
+/// Runs an SSH session on each connection the double accepts, and holds
+/// what those sessions record.
+struct Acceptor {
+    config: Arc<server::Config>,
+    options: Arc<SshServerOptions>,
+    destinations: Arc<Option<std::collections::HashMap<(String, u16), SocketAddr>>>,
+    authorized_fingerprint: Option<String>,
     forwarded: Arc<Mutex<Vec<(String, u16)>>>,
     accepted_auth: Arc<Mutex<Vec<String>>>,
-    connections: Arc<AtomicUsize>,
+    connections: AtomicUsize,
     remote: Arc<RemoteLog>,
-    /// One per accepted connection: aborting it cuts the TCP connection.
-    links: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    /// One per accepted connection: aborting it cuts the connection.
+    links: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Acceptor {
+    fn serve<S>(&self, mut stream: S)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        let handler = DoubleHandler {
+            destinations: Arc::clone(&self.destinations),
+            options: Arc::clone(&self.options),
+            authorized_fingerprint: self.authorized_fingerprint.clone(),
+            forwarded: Arc::clone(&self.forwarded),
+            accepted_auth: Arc::clone(&self.accepted_auth),
+            remote: Arc::clone(&self.remote),
+            sessions: std::collections::HashMap::new(),
+            pids: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            remote_forwards: std::collections::HashMap::new(),
+            withheld: Vec::new(),
+        };
+        let config = Arc::clone(&self.config);
+        // The session runs on one end of an in-memory pipe and this task
+        // carries the connection to the other, so aborting it drops the
+        // connection the way a network failure would.
+        let (session_end, mut link_end) = tokio::io::duplex(64 * 1024);
+        let link = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut link_end).await;
+        });
+        self.links.lock().expect("links").push(link.abort_handle());
+        tokio::spawn(async move {
+            if let Ok(session) = server::run_stream(config, session_end, handler).await {
+                let _ = session.await;
+            }
+        });
+    }
+}
+
+/// Reaches the double through an in-memory pipe instead of TCP.
+#[cfg(test)]
+struct InMemoryTransport(Arc<Acceptor>);
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl crate::endpoint::EndpointTransport for InMemoryTransport {
+    async fn connect(
+        &self,
+        _host: &str,
+        _port: u16,
+    ) -> Result<crate::endpoint::EndpointStream, crate::TunnelError> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        self.0.serve(server);
+        Ok(crate::endpoint::EndpointStream {
+            stream: Box::new(client),
+            source: None,
+        })
+    }
 }
 
 impl SshServerDouble {
@@ -326,76 +397,46 @@ impl SshServerDouble {
             .await
             .expect("bind ssh double");
         let addr = listener.local_addr().expect("ssh double addr");
-        let forwarded = Arc::new(Mutex::new(Vec::new()));
-        let accepted_auth = Arc::new(Mutex::new(Vec::new()));
-        let connections = Arc::new(AtomicUsize::new(0));
-
-        let options = Arc::new(options);
-        let destinations = Arc::new(destinations);
-        let forwarded_for_task = Arc::clone(&forwarded);
-        let accepted_for_task = Arc::clone(&accepted_auth);
-        let connections_for_task = Arc::clone(&connections);
-        let remote = Arc::new(RemoteLog::default());
-        let remote_for_task = Arc::clone(&remote);
-        let links = Arc::new(Mutex::new(Vec::new()));
-        let links_for_task = Arc::clone(&links);
+        let acceptor = Arc::new(Acceptor {
+            config,
+            options: Arc::new(options),
+            destinations: Arc::new(destinations),
+            authorized_fingerprint,
+            forwarded: Arc::new(Mutex::new(Vec::new())),
+            accepted_auth: Arc::new(Mutex::new(Vec::new())),
+            connections: AtomicUsize::new(0),
+            remote: Arc::new(RemoteLog::default()),
+            links: Mutex::new(Vec::new()),
+        });
+        let acceptor_for_task = Arc::clone(&acceptor);
         tokio::spawn(async move {
-            while let Ok((mut stream, _peer)) = listener.accept().await {
-                connections_for_task.fetch_add(1, Ordering::SeqCst);
-                let handler = DoubleHandler {
-                    destinations: destinations.clone(),
-                    options: Arc::clone(&options),
-                    authorized_fingerprint: authorized_fingerprint.clone(),
-                    forwarded: Arc::clone(&forwarded_for_task),
-                    accepted_auth: Arc::clone(&accepted_for_task),
-                    remote: Arc::clone(&remote_for_task),
-                    sessions: std::collections::HashMap::new(),
-                    pids: Arc::new(Mutex::new(std::collections::HashMap::new())),
-                    remote_forwards: std::collections::HashMap::new(),
-                };
-                let config = Arc::clone(&config);
-                // The session runs on one end of an in-memory pipe and this
-                // task carries the TCP connection to the other, so aborting
-                // it drops the connection the way a network failure would.
-                let (session_end, mut link_end) = tokio::io::duplex(64 * 1024);
-                let link = tokio::spawn(async move {
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut link_end).await;
-                });
-                links_for_task
-                    .lock()
-                    .expect("links")
-                    .push(link.abort_handle());
-                tokio::spawn(async move {
-                    if let Ok(session) = server::run_stream(config, session_end, handler).await {
-                        let _ = session.await;
-                    }
-                });
+            while let Ok((stream, _peer)) = listener.accept().await {
+                acceptor_for_task.serve(stream);
             }
         });
 
-        Self {
-            addr,
-            forwarded,
-            accepted_auth,
-            connections,
-            remote,
-            links,
-        }
+        Self { addr, acceptor }
     }
 
     /// What the double did for `exec` and `tcpip-forward` requests so far.
     pub fn remote_records(&self) -> RemoteRecords {
-        self.remote.records.lock().expect("remote records").clone()
+        self.acceptor
+            .remote
+            .records
+            .lock()
+            .expect("remote records")
+            .clone()
     }
 
     /// Wait until `check` finds what it needs in the remote records. This
     /// never times out by itself; bound it in the test.
     pub async fn wait_for_remote<T>(&self, check: impl Fn(&RemoteRecords) -> Option<T>) -> T {
+        let remote = &self.acceptor.remote;
         loop {
-            let changed = self.remote.changed.notified();
+            let changed = remote.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(found) = check(&self.remote.records.lock().expect("remote records")) {
+            if let Some(found) = check(&remote.records.lock().expect("remote records")) {
                 return found;
             }
             changed.await;
@@ -405,7 +446,7 @@ impl SshServerDouble {
     /// Cut every TCP connection the double has accepted, without an SSH
     /// disconnect, as a network failure would.
     pub fn drop_connections(&self) {
-        for link in self.links.lock().expect("links").drain(..) {
+        for link in self.acceptor.links.lock().expect("links").drain(..) {
             link.abort();
         }
     }
@@ -426,17 +467,29 @@ impl SshServerDouble {
     /// Every `(host, port)` the double was asked to forward to, in order. This
     /// is the proof that traffic went *through* the tunnel.
     pub fn forwarded_targets(&self) -> Vec<(String, u16)> {
-        self.forwarded.lock().expect("forwarded").clone()
+        self.acceptor.forwarded.lock().expect("forwarded").clone()
     }
 
-    /// How many TCP connections the double has accepted.
+    /// How many connections the double has accepted.
     pub fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
+        self.acceptor.connections.load(Ordering::SeqCst)
     }
 
     /// Which authentication methods were accepted, in order.
     pub fn accepted_auth(&self) -> Vec<String> {
-        self.accepted_auth.lock().expect("accepted auth").clone()
+        self.acceptor
+            .accepted_auth
+            .lock()
+            .expect("accepted auth")
+            .clone()
+    }
+
+    /// A transport that reaches this double through an in-memory pipe
+    /// instead of TCP, so a test on a paused clock has no real I/O in
+    /// flight while it waits.
+    #[cfg(test)]
+    pub(crate) fn in_memory_transport(&self) -> Arc<dyn crate::endpoint::EndpointTransport> {
+        Arc::new(InMemoryTransport(Arc::clone(&self.acceptor)))
     }
 }
 
@@ -455,6 +508,8 @@ struct DoubleHandler {
     /// This connection's remote forwards, by port: dropping the sender stops
     /// the forward's listener.
     remote_forwards: std::collections::HashMap<u32, tokio::sync::oneshot::Sender<()>>,
+    /// Channel opens left unanswered: dropping a reply would refuse it.
+    withheld: Vec<(Channel<Msg>, server::ChannelOpenHandle)>,
 }
 
 /// The SSH name of a Unix signal number, for an `exit-signal` report.
@@ -668,6 +723,16 @@ impl server::Handler for DoubleHandler {
             .lock()
             .expect("forwarded")
             .push((host_to_connect.to_string(), port));
+
+        if self
+            .options
+            .withhold_channel_open
+            .as_ref()
+            .is_some_and(|(host, withheld)| host == host_to_connect && *withheld == port)
+        {
+            self.withheld.push((channel, reply));
+            return Ok(());
+        }
 
         if self.options.refuse_forwarding {
             reply

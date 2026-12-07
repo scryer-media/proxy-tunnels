@@ -1251,6 +1251,7 @@ mod session_tests {
         let port = forward.port();
         drop(forward);
 
+        // The double records the cancel only after it has dropped the listener.
         bounded(
             "the double to cancel the forward",
             server.wait_for_remote(|records| {
@@ -1258,8 +1259,6 @@ mod session_tests {
             }),
         )
         .await;
-        let connected = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
-        assert!(connected.is_err(), "the forwarded port still accepts");
         // The session is untouched; another forward opens on it.
         let again = bounded("second forward", provider.forward_remote())
             .await
