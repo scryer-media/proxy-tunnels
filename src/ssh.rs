@@ -546,11 +546,10 @@ impl SshTunnelProvider {
     /// quote differently.
     ///
     /// Output arrives through short queues. A reader that falls behind
-    /// holds back the whole connection, not only its own command, because
-    /// russh stops reading the connection until the reader catches up:
-    /// memory stays bounded, but every channel on this provider waits for
-    /// the slowest reader. Read standard output and standard error from
-    /// separate tasks.
+    /// holds back its own command only: what the server sends for it waits,
+    /// within the channel window, and the other channels on this provider
+    /// carry on. Read standard output and standard error from separate
+    /// tasks, since one left unread holds back the other.
     ///
     /// Fails with [`TunnelError::ExecRefused`] when the server declines the
     /// channel or the command, [`TunnelError::ChannelClosed`] when it closes
