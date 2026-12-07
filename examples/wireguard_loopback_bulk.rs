@@ -521,6 +521,7 @@ struct Usage {
     involuntary: i64,
 }
 
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Default)]
 struct Timeval {
@@ -531,6 +532,7 @@ struct Timeval {
     micros: i64,
 }
 
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Default)]
 struct Rusage {
@@ -552,10 +554,28 @@ struct Rusage {
     nivcsw: i64,
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn getrusage(who: i32, usage: *mut Rusage) -> i32;
 }
 
+#[cfg(not(unix))]
+impl Usage {
+    /// There is no `getrusage` here, so every counter reads zero.
+    fn now() -> Self {
+        Self {
+            cpu_seconds: 0.0,
+            user: 0.0,
+            system: 0.0,
+            sent: 0,
+            received: 0,
+            voluntary: 0,
+            involuntary: 0,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Usage {
     fn now() -> Self {
         let mut usage = Rusage::default();

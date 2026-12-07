@@ -750,6 +750,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     pub(crate) fn hostile_arguments() -> Vec<&'static str> {
         vec![
             "plain",
@@ -780,6 +781,7 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     pub(crate) fn expected_printf_output(arguments: &[&str]) -> String {
         arguments
             .iter()
