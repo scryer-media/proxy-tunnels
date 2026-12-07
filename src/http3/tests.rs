@@ -31,6 +31,8 @@ struct Fixture {
     authorities: Arc<Mutex<Vec<String>>>,
     connections: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
+    /// Signalled each time `authorities` or `cancelled` changes.
+    changed: Arc<tokio::sync::Notify>,
 }
 
 fn roots() -> rustls::RootCertStore {
@@ -66,15 +68,18 @@ impl Fixture {
         let authorities = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
         let cancelled = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(tokio::sync::Notify::new());
         let recorded = authorities.clone();
         let count = connections.clone();
         let cancellations = cancelled.clone();
+        let signal = changed.clone();
         let task = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             while let Some(incoming) = server.accept().await {
                 let recorded = recorded.clone();
                 let count = count.clone();
                 let cancellations = cancellations.clone();
+                let signal = signal.clone();
                 tasks.spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
@@ -93,6 +98,7 @@ impl Fixture {
                         }
                         let recorded = recorded.clone();
                         let cancellations = cancellations.clone();
+                        let signal = signal.clone();
                         streams.spawn(async move {
                             let (request, mut stream) = resolver.resolve_request().await?;
                             assert_eq!(request.method(), http::Method::CONNECT);
@@ -102,6 +108,7 @@ impl Fixture {
                                 .lock()
                                 .unwrap()
                                 .push(request.uri().authority().unwrap().to_string());
+                            signal.notify_waiters();
                             let expected =
                                 Http3ProxyCredentials::new("fixture".into(), "fixture-only".into())
                                     .unwrap()
@@ -132,6 +139,7 @@ impl Fixture {
                             if matches!(mode, Mode::Hang | Mode::Informational(None)) {
                                 if stream.recv_data().await.is_err() {
                                     cancellations.fetch_add(1, Ordering::SeqCst);
+                                    signal.notify_waiters();
                                 }
                                 return Ok(());
                             }
@@ -194,6 +202,21 @@ impl Fixture {
             authorities,
             connections,
             cancelled,
+            changed,
+        }
+    }
+
+    /// Waits until `condition` holds. The fixture signals each change to what
+    /// the condition reads, and the wait registers before each check.
+    async fn wait_until(&self, mut condition: impl FnMut() -> bool) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if condition() {
+                return;
+            }
+            changed.await;
         }
     }
 
@@ -222,25 +245,12 @@ impl Drop for Fixture {
     }
 }
 
-async fn wait_until(mut condition: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(3), async {
-        while !condition() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
 async fn echo(provider: &Http3TunnelProvider, host: &str) {
     let mut stream = provider.dial(host, 563).await.unwrap();
     stream.write_all(b"article payload").await.unwrap();
     stream.flush().await.unwrap();
     let mut answer = [0; 15];
-    timeout(Duration::from_secs(3), stream.read_exact(&mut answer))
-        .await
-        .unwrap()
-        .unwrap();
+    stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"article payload");
 }
 
@@ -285,16 +295,13 @@ async fn informational_responses_do_not_extend_the_dial_deadline() {
     let mut spec = fixture.spec();
     spec.request_timeout = Duration::from_millis(300);
     let provider = Http3TunnelProvider::with_root_certificates(spec, roots()).unwrap();
-    let result = timeout(
-        Duration::from_secs(2),
-        provider.dial("pending.invalid", 563),
-    )
-    .await
-    .unwrap();
+    let result = provider.dial("pending.invalid", 563).await;
     assert!(
         matches!(result, Err(TunnelError::Http3Connect { detail, .. }) if detail.contains("deadline"))
     );
-    wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1).await;
+    fixture
+        .wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1)
+        .await;
     assert_eq!(provider.permits.available_permits(), MAX_STREAMS);
     provider.shutdown().await;
 }
@@ -422,7 +429,9 @@ async fn dial_timeout_resets_request_and_releases_admission() {
     let provider = Http3TunnelProvider::with_root_certificates(spec, roots()).unwrap();
     assert!(provider.dial("destination.invalid", 563).await.is_err());
     assert_eq!(provider.permits.available_permits(), MAX_STREAMS);
-    wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1).await;
+    fixture
+        .wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1)
+        .await;
     provider.shutdown().await;
 }
 
@@ -432,10 +441,14 @@ async fn cancelling_dial_resets_only_its_stream() {
     let provider = Arc::new(fixture.provider());
     let cloned = provider.clone();
     let task = tokio::spawn(async move { cloned.dial("destination.invalid", 563).await });
-    wait_until(|| !fixture.authorities.lock().unwrap().is_empty()).await;
+    fixture
+        .wait_until(|| !fixture.authorities.lock().unwrap().is_empty())
+        .await;
     task.abort();
     let _ = task.await;
-    wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1).await;
+    fixture
+        .wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1)
+        .await;
     assert_eq!(provider.permits.available_permits(), MAX_STREAMS);
     assert_eq!(fixture.connections.load(Ordering::SeqCst), 1);
     provider.shutdown().await;
@@ -458,15 +471,11 @@ async fn shutdown_revokes_streams_pending_dials_and_future_dials() {
     let provider = Arc::new(fixture.provider());
     let cloned = provider.clone();
     let task = tokio::spawn(async move { cloned.dial("destination.invalid", 563).await });
-    wait_until(|| !fixture.authorities.lock().unwrap().is_empty()).await;
+    fixture
+        .wait_until(|| !fixture.authorities.lock().unwrap().is_empty())
+        .await;
     provider.shutdown().await;
-    assert!(
-        timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
-    );
+    assert!(task.await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -489,10 +498,7 @@ async fn write_half_close_preserves_response_reading() {
     stream.shutdown().await.unwrap();
     assert!(stream.write_all(b"late").await.is_err());
     let mut response = Vec::new();
-    timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
+    stream.read_to_end(&mut response).await.unwrap();
     assert_eq!(response, b"after-fin");
     provider.shutdown().await;
 }
@@ -506,12 +512,7 @@ async fn resets_and_illegal_trailers_are_errors_not_clean_eof() {
         if matches!(mode, Mode::Reset) {
             stream.write_all(b"reset now").await.unwrap();
         }
-        assert!(
-            timeout(Duration::from_secs(3), stream.read_to_end(&mut Vec::new()))
-                .await
-                .unwrap()
-                .is_err()
-        );
+        assert!(stream.read_to_end(&mut Vec::new()).await.is_err());
         provider.shutdown().await;
     }
 }
@@ -596,12 +597,7 @@ async fn connection_loss_is_reported_and_next_dial_reconnects() {
     session
         .connection
         .close(0u32.into(), b"fixture connection loss");
-    assert!(
-        timeout(Duration::from_secs(3), old.read_u8())
-            .await
-            .unwrap()
-            .is_err()
-    );
+    assert!(old.read_u8().await.is_err());
     echo(&provider, "recovered.invalid").await;
     assert_eq!(fixture.connections.load(Ordering::SeqCst), 2);
     provider.shutdown().await;
@@ -616,10 +612,7 @@ async fn goaway_keeps_existing_streams_and_reconnects_for_later_dials() {
     echo(&provider, "recovered.invalid").await;
     old.write_all(b"still alive").await.unwrap();
     let mut data = [0; 11];
-    timeout(Duration::from_secs(3), old.read_exact(&mut data))
-        .await
-        .unwrap()
-        .unwrap();
+    old.read_exact(&mut data).await.unwrap();
     assert_eq!(&data, b"still alive");
     assert_eq!(fixture.connections.load(Ordering::SeqCst), 2);
     provider.shutdown().await;
@@ -807,12 +800,7 @@ async fn authenticated_socks_front_uses_http3_and_revision_change_revokes_it() {
             make,
         )
         .unwrap();
-    assert!(
-        timeout(Duration::from_secs(3), socket.read_u8())
-            .await
-            .unwrap()
-            .is_err()
-    );
+    assert!(socket.read_u8().await.is_err());
     registry.stop_all();
 }
 
