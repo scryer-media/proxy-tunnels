@@ -321,9 +321,7 @@ where
                 Err(StreamErrorIncoming::ConnectionErrorIncoming { connection_error }) => {
                     return Poll::Ready(Err(PollTypeError::IncomingError(connection_error)));
                 }
-                Err(StreamErrorIncoming::StreamTerminated { .. }) => {
-                    Some(StreamEnd::Reset)
-                }
+                Err(StreamErrorIncoming::StreamTerminated { .. }) => Some(StreamEnd::Reset),
                 Err(StreamErrorIncoming::Unknown(_err)) => {
                     #[cfg(feature = "tracing")]
                     tracing::error!("Unknown error when reading stream {}", _err);
