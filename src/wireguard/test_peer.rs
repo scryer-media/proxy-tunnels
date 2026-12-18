@@ -249,7 +249,7 @@ impl WireGuardTestPeer {
             Peer::new(PublicKey::from(options.client_public_key)).with_allowed_ips(vec![
                 IpNetwork::new(IpAddr::V4(TEST_CLIENT_ADDRESS), 32).expect("a /32"),
             ]);
-        peer.preshared_key = options.preshared_key;
+        peer.preshared_key = options.preshared_key.map(gotatun::noise::PresharedKey::new);
 
         // Port 0: the operating system picks the port as the socket binds, and
         // the factory reports it. Probing for a free port first and binding it

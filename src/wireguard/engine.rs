@@ -34,9 +34,8 @@ use std::time::Duration;
 use gotatun::noise::errors::WireGuardError;
 use gotatun::noise::index_table::IndexTable;
 use gotatun::noise::rate_limiter::RateLimiter;
-use gotatun::noise::{Tunn, TunnResult};
+use gotatun::noise::{PresharedKey, Tunn, TunnResult};
 use gotatun::packet::{Ip, Packet, PacketBufPool, WgKind};
-use gotatun::tun::MtuWatcher;
 use gotatun::udp::{UdpRecv, UdpSend};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
@@ -346,7 +345,7 @@ pub(crate) struct Engine {
     config: EngineConfig,
     send: TunnelSocket,
     recv: TunnelSocket,
-    mtu: MtuWatcher,
+    mtu: u16,
     status: Arc<EngineStatus>,
     /// Scratch the socket reuses across batched sends.
     send_buf: <TunnelSocket as UdpSend>::SendManyBuf,
@@ -381,7 +380,7 @@ impl Engine {
             tunn,
             rate_limiter,
             index_table,
-            mtu: MtuWatcher::new(config.mtu),
+            mtu: config.mtu,
             config,
             send,
             recv,
@@ -657,10 +656,8 @@ impl Engine {
         {
             return;
         }
-        if let Some(packet) = self
-            .tunn
-            .handle_outgoing_packet(packet.into(), Some(&mut self.mtu))
-        {
+        let mtu = self.mtu;
+        if let Some(packet) = self.tunn.handle_outgoing_packet(packet.into(), || mtu) {
             self.note_sent(&packet);
             wire.push((packet.into(), self.config.endpoint));
         }
@@ -703,7 +700,8 @@ impl Engine {
                     self.round_trip = Some(initiated.elapsed());
                 }
                 wire.push((answer.into(), source));
-                for queued in self.tunn.get_queued_packets(&mut self.mtu) {
+                let mtu = self.mtu;
+                for queued in self.tunn.get_queued_packets(|| mtu) {
                     wire.push((queued.into(), source));
                 }
             }
@@ -759,7 +757,7 @@ fn fresh_tunn(
     Tunn::new(
         config.private_key.clone(),
         config.peer_public_key,
-        config.preshared_key,
+        config.preshared_key.map(PresharedKey::new),
         config.persistent_keepalive,
         index_table.clone(),
         Arc::clone(rate_limiter),
