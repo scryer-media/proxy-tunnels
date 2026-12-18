@@ -564,7 +564,7 @@ impl StackShared {
         let claimed =
             self.open_sockets
                 .open
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
                     (open < cap).then_some(open + 1)
                 });
         if claimed.is_err() {
