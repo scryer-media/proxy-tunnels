@@ -45,6 +45,7 @@ mod error;
 #[cfg(feature = "http3")]
 pub mod http3;
 mod provider;
+mod read_mark;
 mod registry;
 pub mod socks5;
 mod ssh;
@@ -60,6 +61,7 @@ pub use provider::{
     ED25519_ONLY_PRIVATE_KEY_MESSAGE, NoopTunnelObserver, TunnelObserver, TunnelProvider,
     TunnelSpec, TunnelStream,
 };
+pub use read_mark::{ReadMark, marked};
 pub use registry::{TunnelFront, TunnelRegistry};
 pub use socks5::Socks5Credentials;
 pub use ssh::{

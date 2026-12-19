@@ -1,5 +1,5 @@
 //! Caller-owned endpoint transports for bound and composed tunnels.
-use crate::{TunnelError, TunnelStream};
+use crate::{ReadMark, TunnelError, TunnelStream};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
@@ -13,13 +13,22 @@ pub struct EndpointStream {
 #[async_trait::async_trait]
 pub trait EndpointTransport: Send + Sync {
     async fn connect(&self, host: &str, port: u16) -> Result<EndpointStream, TunnelError>;
+
+    /// As [`connect`](Self::connect), with a [`ReadMark`] for the stream
+    /// when it can take one. The default calls `connect` and returns no mark.
+    async fn connect_marked(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(EndpointStream, Option<ReadMark>), TunnelError> {
+        Ok((self.connect(host, port).await?, None))
+    }
 }
 
 pub struct SystemEndpointTransport;
 
-#[async_trait::async_trait]
-impl EndpointTransport for SystemEndpointTransport {
-    async fn connect(&self, host: &str, port: u16) -> Result<EndpointStream, TunnelError> {
+impl SystemEndpointTransport {
+    async fn dial(host: &str, port: u16) -> Result<tokio::net::TcpStream, TunnelError> {
         let stream = tokio::net::TcpStream::connect((host, port))
             .await
             .map_err(|error| TunnelError::Connect {
@@ -30,11 +39,31 @@ impl EndpointTransport for SystemEndpointTransport {
         stream
             .set_nodelay(true)
             .map_err(|error| TunnelError::Engine(error.to_string()))?;
+        Ok(stream)
+    }
+}
+
+#[async_trait::async_trait]
+impl EndpointTransport for SystemEndpointTransport {
+    async fn connect(&self, host: &str, port: u16) -> Result<EndpointStream, TunnelError> {
+        let stream = Self::dial(host, port).await?;
         let source = stream.local_addr().ok();
         Ok(EndpointStream {
             stream: Box::new(stream),
             source,
         })
+    }
+
+    /// Marks the socket where the platform has a receive low-water mark.
+    async fn connect_marked(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(EndpointStream, Option<ReadMark>), TunnelError> {
+        let stream = Self::dial(host, port).await?;
+        let source = stream.local_addr().ok();
+        let (stream, mark) = crate::marked(stream);
+        Ok((EndpointStream { stream, source }, mark))
     }
 }
 
