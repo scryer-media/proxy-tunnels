@@ -1275,7 +1275,10 @@ impl TunnelBuilder {
         let addresses = resolved.map_err(|error| TunnelError::WireGuardConnect {
             host: host.clone(),
             port,
-            cause: crate::WireGuardCause::EndpointUnresolved(error.kind()),
+            cause: crate::WireGuardCause::EndpointUnresolved {
+                kind: error.kind(),
+                detail: error.to_string(),
+            },
         })?;
 
         endpoints(addresses)
