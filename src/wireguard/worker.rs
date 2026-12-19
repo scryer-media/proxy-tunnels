@@ -59,9 +59,10 @@ impl TunnelWorker {
                 stop: Some(stop),
             })
             .map_err(|error| {
-                TunnelError::Engine(format!(
-                    "the tunnel {proxy_config_id} could not start its thread: {error}"
-                ))
+                TunnelError::Engine(crate::EngineFault::Thread {
+                    proxy: proxy_config_id.to_owned(),
+                    kind: error.kind(),
+                })
             })
     }
 

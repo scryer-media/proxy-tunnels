@@ -396,9 +396,7 @@ impl crate::endpoint::DatagramTransport for SlowCarrier {
         _peer: std::net::SocketAddr,
     ) -> Result<Arc<dyn crate::endpoint::DatagramSocket>, TunnelError> {
         tokio::time::sleep(self.0).await;
-        Err(TunnelError::Engine(
-            "the carrier's own handshake failed".into(),
-        ))
+        Err(TunnelError::Engine(crate::EngineFault::Stopped))
     }
 }
 
@@ -412,14 +410,19 @@ async fn bringing_the_carrier_up_is_not_charged_to_the_carried_tunnels_timeout()
     let carried = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
         .with_datagram_transport(carrier);
 
-    let message = match carried.prepare().await {
-        Ok(()) => panic!("a failed carrier fails the carried tunnel"),
-        Err(error) => error.to_string(),
-    };
+    let error = carried
+        .prepare()
+        .await
+        .expect_err("a failed carrier fails the carried tunnel");
     // The carrier's own outcome, not this tunnel's timeout cutting it short.
-    assert!(message.contains("tunnel beneath"), "{message}");
     assert!(
-        message.contains("the carrier's own handshake failed"),
-        "{message}"
+        matches!(
+            &error,
+            TunnelError::WireGuardConnect {
+                cause: crate::WireGuardCause::Carrier(beneath),
+                ..
+            } if **beneath == TunnelError::Engine(crate::EngineFault::Stopped)
+        ),
+        "{error}"
     );
 }

@@ -99,9 +99,9 @@ static SHARED: LazyLock<std::io::Result<TunnelRegistry>> = LazyLock::new(|| {
 impl TunnelRegistry {
     /// The process-wide registry, creating its runtime on first use.
     pub fn shared() -> Result<&'static TunnelRegistry, TunnelError> {
-        SHARED.as_ref().map_err(|error| {
-            TunnelError::Engine(format!("could not start the tunnel runtime: {error}"))
-        })
+        SHARED
+            .as_ref()
+            .map_err(|error| TunnelError::Engine(crate::EngineFault::Runtime(error.kind())))
     }
 
     /// A registry that runs its tunnels on an existing runtime. For tests, and
@@ -204,15 +204,14 @@ impl TunnelRegistry {
 
         let provider = make_provider()?;
         // Bound and read synchronously; only the accept loop needs a runtime.
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| {
-            TunnelError::Engine(format!("could not bind a loopback tunnel front: {error}"))
-        })?;
-        listener.set_nonblocking(true).map_err(|error| {
-            TunnelError::Engine(format!("could not prepare the tunnel front: {error}"))
-        })?;
-        let front_addr = listener.local_addr().map_err(|error| {
-            TunnelError::Engine(format!("could not read the tunnel front address: {error}"))
-        })?;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|error| TunnelError::Engine(crate::EngineFault::FrontBind(error.kind())))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| TunnelError::Engine(crate::EngineFault::FrontPrepare(error.kind())))?;
+        let front_addr = listener
+            .local_addr()
+            .map_err(|error| TunnelError::Engine(crate::EngineFault::FrontAddress(error.kind())))?;
 
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let front = Arc::new(Socks5Front::new(
@@ -329,7 +328,7 @@ mod tests {
             Err(TunnelError::Dial {
                 host: host.to_string(),
                 port,
-                detail: "counting provider never dials".to_string(),
+                cause: crate::DialCause::NoSocket,
             })
         }
         fn describe(&self) -> String {

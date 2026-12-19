@@ -104,17 +104,15 @@ impl FromStr for IpCidr {
             None => (text, None),
         };
         let address = IpAddr::from_str(address.trim()).map_err(|_| {
-            TunnelError::Configuration(format!(
-                "`{text}` is not a tunnel address; expected something like `10.6.0.2/32`"
-            ))
+            TunnelError::Configuration(address_fault(text, crate::AddressFault::NotAnAddress))
         })?;
         let cidr = match prefix {
             None => IpCidr::host(address),
             Some(prefix) => {
                 let prefix_len = u8::from_str(prefix.trim()).map_err(|_| {
-                    TunnelError::Configuration(format!(
-                        "`{text}` has an unreadable prefix length; expected something like \
-                         `10.6.0.2/32`"
+                    TunnelError::Configuration(address_fault(
+                        text,
+                        crate::AddressFault::PrefixUnreadable,
                     ))
                 })?;
                 IpCidr {
@@ -124,9 +122,11 @@ impl FromStr for IpCidr {
             }
         };
         if cidr.prefix_len > cidr.max_prefix_len() {
-            return Err(TunnelError::Configuration(format!(
-                "`{text}` has a prefix length above /{}",
-                cidr.max_prefix_len()
+            return Err(TunnelError::Configuration(address_fault(
+                text,
+                crate::AddressFault::PrefixTooLong {
+                    max: cidr.max_prefix_len(),
+                },
             )));
         }
         Ok(cidr)
@@ -287,47 +287,35 @@ impl WireGuardSpec {
     pub fn validate(&self) -> Result<(), TunnelError> {
         if self.endpoint_host.trim().is_empty() {
             return Err(TunnelError::Configuration(
-                "the tunnel has no endpoint host".to_string(),
+                crate::ConfigFault::NoEndpointHost,
             ));
         }
         if self.endpoint_port == 0 {
             return Err(TunnelError::Configuration(
-                "the tunnel has no endpoint port".to_string(),
+                crate::ConfigFault::NoEndpointPort,
             ));
         }
         if self.addresses.is_empty() {
-            return Err(TunnelError::Configuration(
-                "the tunnel has no interface address; add the `Address` line from the \
-                 WireGuard configuration (for example `10.6.0.2/32`)"
-                    .to_string(),
-            ));
+            return Err(TunnelError::Configuration(crate::ConfigFault::NoAddress));
         }
         if self.mtu < MIN_WIREGUARD_MTU || self.mtu > MAX_WIREGUARD_MTU {
-            return Err(TunnelError::Configuration(format!(
-                "the tunnel MTU must be between {MIN_WIREGUARD_MTU} and {MAX_WIREGUARD_MTU}; \
-                 {} is outside that range",
-                self.mtu
-            )));
+            return Err(TunnelError::Configuration(crate::ConfigFault::Mtu {
+                mtu: self.mtu,
+                min: MIN_WIREGUARD_MTU,
+                max: MAX_WIREGUARD_MTU,
+            }));
         }
         if self.private_key == [0u8; 32] {
-            return Err(TunnelError::Configuration(
-                "the tunnel has no private key".to_string(),
-            ));
+            return Err(TunnelError::Configuration(crate::ConfigFault::NoPrivateKey));
         }
         if self.peer_public_key == [0u8; 32] {
-            return Err(TunnelError::Configuration(
-                "the tunnel has no peer public key".to_string(),
-            ));
+            return Err(TunnelError::Configuration(crate::ConfigFault::NoPeerKey));
         }
         // A peer whose public key is our own public key can never complete a
         // handshake, and the mistake (pasting the wrong half of a key pair) is
         // common enough to be worth naming.
         if public_key_of(&self.private_key) == BASE64_STANDARD.encode(self.peer_public_key) {
-            return Err(TunnelError::Configuration(
-                "the peer public key is this tunnel's own public key; the `PublicKey` in the \
-                 `[Peer]` section must be the *server's* key"
-                    .to_string(),
-            ));
+            return Err(TunnelError::Configuration(crate::ConfigFault::PeerIsSelf));
         }
         Ok(())
     }
@@ -340,21 +328,15 @@ impl WireGuardSpec {
 pub fn parse_key(base64: &str) -> Result<[u8; 32], TunnelError> {
     let trimmed = base64.trim();
     if trimmed.is_empty() {
-        return Err(TunnelError::Configuration(format!(
-            "the key is empty; {WIREGUARD_KEY_MESSAGE}"
+        return Err(TunnelError::Configuration(key_fault(
+            crate::KeyFault::Empty,
         )));
     }
-    let bytes = BASE64_STANDARD.decode(trimmed).map_err(|_| {
-        TunnelError::Configuration(format!(
-            "the key is not valid base64; {WIREGUARD_KEY_MESSAGE}"
-        ))
-    })?;
-    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-        TunnelError::Configuration(format!(
-            "the key decodes to {} bytes, not 32; {WIREGUARD_KEY_MESSAGE}",
-            bytes.len()
-        ))
-    })
+    let bytes = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|_| TunnelError::Configuration(key_fault(crate::KeyFault::NotBase64)))?;
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| TunnelError::Configuration(key_fault(crate::KeyFault::Length(bytes.len()))))
 }
 
 /// The base64 public key belonging to a private key, as `wg pubkey` prints it.
@@ -379,26 +361,36 @@ pub fn validate_wireguard_keys(
     peer_public_key: &str,
     preshared_key: Option<&str>,
 ) -> Result<(), TunnelError> {
-    let private = parse_key(private_key).map_err(|error| prefix(error, "private key"))?;
-    let peer = parse_key(peer_public_key).map_err(|error| prefix(error, "peer public key"))?;
+    let private = parse_key(private_key).map_err(|error| prefix(error, crate::KeyRole::Private))?;
+    let peer = parse_key(peer_public_key).map_err(|error| prefix(error, crate::KeyRole::Peer))?;
     if let Some(preshared) = preshared_key.map(str::trim).filter(|key| !key.is_empty()) {
-        parse_key(preshared).map_err(|error| prefix(error, "preshared key"))?;
+        parse_key(preshared).map_err(|error| prefix(error, crate::KeyRole::Preshared))?;
     }
     if public_key_of(&private) == BASE64_STANDARD.encode(peer) {
-        return Err(TunnelError::Configuration(
-            "the peer public key is this tunnel's own public key; the `PublicKey` in the \
-             `[Peer]` section must be the *server's* key"
-                .to_string(),
-        ));
+        return Err(TunnelError::Configuration(crate::ConfigFault::PeerIsSelf));
     }
     Ok(())
 }
 
+fn key_fault(fault: crate::KeyFault) -> crate::ConfigFault {
+    crate::ConfigFault::Key { role: None, fault }
+}
+
+fn address_fault(text: &str, fault: crate::AddressFault) -> crate::ConfigFault {
+    crate::ConfigFault::Address {
+        text: text.to_owned(),
+        fault,
+    }
+}
+
 /// Say which of the three keys the operator has to go and fix.
-fn prefix(error: TunnelError, which: &str) -> TunnelError {
+fn prefix(error: TunnelError, which: crate::KeyRole) -> TunnelError {
     match error {
-        TunnelError::Configuration(message) => {
-            TunnelError::Configuration(format!("{which}: {message}"))
+        TunnelError::Configuration(crate::ConfigFault::Key { fault, .. }) => {
+            TunnelError::Configuration(crate::ConfigFault::Key {
+                role: Some(which),
+                fault,
+            })
         }
         other => other,
     }
@@ -502,10 +494,13 @@ mod tests {
             "fd00::2/129",
         ] {
             let error = text.parse::<IpCidr>().expect_err(text);
-            let TunnelError::Configuration(message) = error else {
-                panic!("expected a configuration error for {text:?}");
-            };
-            assert!(!message.is_empty(), "{text}");
+            assert!(
+                matches!(
+                    error,
+                    TunnelError::Configuration(crate::ConfigFault::Address { .. })
+                ),
+                "{text}"
+            );
         }
     }
 
@@ -545,10 +540,14 @@ mod tests {
     fn an_unusable_key_says_what_wireguard_keys_look_like() {
         for text in ["", "not base64!", &BASE64_STANDARD.encode([0u8; 16])] {
             let error = parse_key(text).expect_err(text);
-            let TunnelError::Configuration(message) = error else {
-                panic!("expected a configuration error for {text:?}");
-            };
-            assert!(message.contains(WIREGUARD_KEY_MESSAGE), "{message}");
+            assert!(
+                matches!(
+                    error,
+                    TunnelError::Configuration(crate::ConfigFault::Key { role: None, .. })
+                ),
+                "{text}"
+            );
+            assert!(error.to_string().contains(WIREGUARD_KEY_MESSAGE), "{error}");
         }
     }
 

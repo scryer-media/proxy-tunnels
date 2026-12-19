@@ -64,12 +64,12 @@ impl WgUdpSocket {
                 .sockets_mut()
                 .get_mut::<udp::Socket>(handle)
                 .bind(local_port);
-            if let Err(error) = bound {
+            if bound.is_err() {
                 stack.discard(handle);
                 stack.release_udp_port(local_port);
-                return Err(TunnelError::Engine(format!(
-                    "the tunnel could not bind UDP port {local_port}: {error:?}"
-                )));
+                return Err(TunnelError::Engine(crate::EngineFault::UdpBind {
+                    port: local_port,
+                }));
             }
             Ok((handle, local_port))
         })?;

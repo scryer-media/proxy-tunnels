@@ -296,9 +296,7 @@ async fn informational_responses_do_not_extend_the_dial_deadline() {
     spec.request_timeout = Duration::from_millis(300);
     let provider = Http3TunnelProvider::with_root_certificates(spec, roots()).unwrap();
     let result = provider.dial("pending.invalid", 563).await;
-    assert!(
-        matches!(result, Err(TunnelError::Http3Connect { detail, .. }) if detail.contains("deadline"))
-    );
+    assert!(matches!(result, Err(TunnelError::Http3Connect { cause, .. }) if is_deadline(cause)));
     fixture
         .wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1)
         .await;
@@ -922,7 +920,7 @@ async fn a_stalled_endpoint_lookup_ends_at_the_deadline_and_frees_the_lock() {
     tokio::time::resume();
     for result in [holding, waiting] {
         assert!(
-            matches!(&result, Err(TunnelError::Http3Connect { detail, .. }) if detail.contains("deadline")),
+            matches!(&result, Err(TunnelError::Http3Connect { cause, .. }) if is_deadline(*cause)),
             "{result:?}"
         );
     }
@@ -1001,4 +999,11 @@ async fn a_proxy_named_by_host_with_no_resolver_is_not_dialled() {
     ));
     assert_eq!(fixture.connections.load(Ordering::SeqCst), 0);
     provider.shutdown().await;
+}
+
+fn is_deadline(cause: crate::Http3Cause) -> bool {
+    matches!(
+        cause,
+        crate::Http3Cause::Deadline | crate::Http3Cause::AttemptDeadline
+    )
 }

@@ -388,12 +388,12 @@ async fn a_name_the_peer_does_not_know_fails_with_the_resolver_saying_so() {
         .await
         .err()
         .expect("an unknown name must not dial");
-    let TunnelError::Dial { host, port, detail } = &error else {
+    let TunnelError::Dial { host, port, cause } = &error else {
         panic!("expected a dial failure, got {error}");
     };
     assert_eq!(host, "absent.tunnel.test");
     assert_eq!(*port, 80, "the caller's port, not the resolver's");
-    assert!(detail.contains("does not know this name"), "{detail}");
+    assert_eq!(*cause, crate::DialCause::Name(crate::NameFault::Unknown));
 }
 
 #[tokio::test]
@@ -534,10 +534,7 @@ async fn a_tunnel_with_no_resolver_says_so_instead_of_asking_this_machine() {
         .await
         .err()
         .expect("a name without a resolver must not dial");
-    let TunnelError::Configuration(message) = &error else {
-        panic!("expected a configuration error, got {error}");
-    };
-    assert!(message.contains("no DNS server configured"), "{message}");
+    assert_eq!(error, TunnelError::Configuration(crate::ConfigFault::NoDns));
     assert!(peer.dns_queries().is_empty());
 }
 
@@ -555,10 +552,11 @@ async fn localhost_is_refused_rather_than_pointed_at_this_machine() {
             .await
             .err()
             .expect("localhost must never resolve locally");
-        let TunnelError::Configuration(message) = &error else {
-            panic!("expected a configuration error for {name}, got {error}");
-        };
-        assert!(message.contains("name this machine"), "{message}");
+        assert_eq!(
+            error,
+            TunnelError::Configuration(crate::ConfigFault::LocalhostThroughTunnel),
+            "{name}"
+        );
     }
 }
 
@@ -970,12 +968,12 @@ async fn a_stack_with_only_ipv6_refuses_an_ipv4_destination_clearly() {
         .err()
         .expect("a v4 destination is unreachable from a v6-only stack");
 
-    let TunnelError::Dial { host, port, detail } = &error else {
+    let TunnelError::Dial { host, port, cause } = &error else {
         panic!("expected a dial failure, got {error}");
     };
     assert_eq!(host, &TEST_PEER_ADDRESS.to_string());
     assert_eq!(*port, peer.http_port());
-    assert!(detail.contains("family"), "{detail}");
+    assert_eq!(*cause, crate::DialCause::Unaddressable);
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the refusal must be immediate, not a timeout"
@@ -994,10 +992,10 @@ async fn a_misconfigured_spec_fails_before_any_socket_is_opened() {
         .await
         .err()
         .expect("a spec with no interface address must not dial");
-    let TunnelError::Configuration(message) = &error else {
-        panic!("expected a configuration error, got {error}");
-    };
-    assert!(message.contains("interface address"), "{message}");
+    assert_eq!(
+        error,
+        TunnelError::Configuration(crate::ConfigFault::NoAddress)
+    );
 }
 
 #[tokio::test]
@@ -1741,7 +1739,7 @@ async fn resolution_and_connect_share_one_dial_budget() {
         .expect("a silent address must not connect");
     let finished = tokio::time::Instant::now();
     assert!(
-        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        matches!(&error, TunnelError::Dial { cause, .. } if cause.is_silence()),
         "{error}"
     );
     // The answer is held 3 s, so the lookup starts a fresh query each second
@@ -1976,7 +1974,7 @@ async fn a_silent_destination_on_an_old_session_keeps_the_tunnel_and_its_sockets
         .err()
         .expect("a silent destination must not connect");
     assert!(
-        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        matches!(&error, TunnelError::Dial { cause, .. } if cause.is_silence()),
         "{error}"
     );
     assert!(
@@ -2023,7 +2021,7 @@ async fn a_silent_destination_after_an_answer_through_the_tunnel_costs_no_handsh
         .err()
         .expect("a silent destination must not connect");
     assert!(
-        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        matches!(&error, TunnelError::Dial { cause, .. } if cause.is_silence()),
         "{error}"
     );
     assert_eq!(peer.dns_queries(), vec!["silent.tunnel.test".to_string()]);
@@ -2320,7 +2318,7 @@ impl crate::endpoint::DatagramTransport for ScriptedCarrier {
     ) -> Result<Arc<dyn crate::endpoint::DatagramSocket>, TunnelError> {
         let udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
-            .map_err(|error| TunnelError::Engine(error.to_string()))?;
+            .map_err(|error| TunnelError::Engine(crate::EngineFault::Socket(error.kind())))?;
         let socket = Arc::new(ScriptedSocket {
             udp,
             script: Mutex::default(),
@@ -2540,8 +2538,13 @@ async fn callers_share_one_bring_up_and_its_failure_and_the_next_starts_another(
             .expect("caller")
             .expect_err("a silent peer does not come up");
         assert!(
-            matches!(&error, TunnelError::WireGuardConnect { detail, .. }
-                if detail.contains("did not complete a handshake")),
+            matches!(
+                &error,
+                TunnelError::WireGuardConnect {
+                    cause: crate::WireGuardCause::NoHandshake { .. },
+                    ..
+                }
+            ),
             "every caller gets the bring-up's own failure: {error}"
         );
     }
@@ -2668,8 +2671,13 @@ async fn a_caller_with_a_shorter_deadline_fails_at_it_and_the_bring_up_goes_on()
     };
     assert_eq!(tokio::time::Instant::now(), short);
     assert!(
-        matches!(&error, TunnelError::WireGuardConnect { detail, .. }
-            if detail.contains("still coming up")),
+        matches!(
+            &error,
+            TunnelError::WireGuardConnect {
+                cause: crate::WireGuardCause::StillComingUp,
+                ..
+            }
+        ),
         "{error}"
     );
 
