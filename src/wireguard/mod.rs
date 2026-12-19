@@ -1638,6 +1638,18 @@ fn base64_of(key: &[u8; 32]) -> String {
     base64::prelude::BASE64_STANDARD.encode(key)
 }
 
+// Why the tunnel's socket could not be bound: the failure of a carrier
+// beneath, when the error carries one, else the system's kind.
+fn bind_cause(error: &std::io::Error) -> crate::WireGuardCause {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<TunnelError>())
+    {
+        Some(carrier) => crate::WireGuardCause::Carrier(Box::new(carrier.clone())),
+        None => crate::WireGuardCause::Bind(error.kind()),
+    }
+}
+
 #[cfg(test)]
 mod probe_tests {
     use super::*;
@@ -1722,17 +1734,5 @@ mod probe_tests {
     fn the_probe_uses_only_the_tunnels_own_address() {
         let probe = handshake_probe(&spec_with("10.63.0.2/32"));
         assert_eq!(probe.source(), probe.destination());
-    }
-}
-
-// Why the tunnel's socket could not be bound: the failure of a carrier
-// beneath, when the error carries one, else the system's kind.
-fn bind_cause(error: &std::io::Error) -> crate::WireGuardCause {
-    match error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<TunnelError>())
-    {
-        Some(carrier) => crate::WireGuardCause::Carrier(Box::new(carrier.clone())),
-        None => crate::WireGuardCause::Bind(error.kind()),
     }
 }

@@ -1060,6 +1060,25 @@ pub(crate) fn decode_private_key(
     Ok(key)
 }
 
+// The server's reason for refusing a channel, by its RFC 4254 code.
+fn channel_refusal(reason: &russh::ChannelOpenFailure) -> ChannelRefusal {
+    match reason {
+        russh::ChannelOpenFailure::AdministrativelyProhibited => {
+            ChannelRefusal::AdministrativelyProhibited
+        }
+        russh::ChannelOpenFailure::ConnectFailed => ChannelRefusal::ConnectFailed,
+        russh::ChannelOpenFailure::UnknownChannelType => ChannelRefusal::UnknownChannelType,
+        russh::ChannelOpenFailure::ResourceShortage => ChannelRefusal::ResourceShortage,
+        russh::ChannelOpenFailure::Other { code, .. } => ChannelRefusal::from_code(*code),
+    }
+}
+
+// What a session's own failure under a channel open came to. The one place
+// the SSH engine's error becomes this crate's.
+fn session_fault(error: &russh::Error) -> SessionFault {
+    SessionFault::from(error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2070,23 +2089,4 @@ mod tests {
         );
         provider.shutdown().await;
     }
-}
-
-// The server's reason for refusing a channel, by its RFC 4254 code.
-fn channel_refusal(reason: &russh::ChannelOpenFailure) -> ChannelRefusal {
-    match reason {
-        russh::ChannelOpenFailure::AdministrativelyProhibited => {
-            ChannelRefusal::AdministrativelyProhibited
-        }
-        russh::ChannelOpenFailure::ConnectFailed => ChannelRefusal::ConnectFailed,
-        russh::ChannelOpenFailure::UnknownChannelType => ChannelRefusal::UnknownChannelType,
-        russh::ChannelOpenFailure::ResourceShortage => ChannelRefusal::ResourceShortage,
-        russh::ChannelOpenFailure::Other { code, .. } => ChannelRefusal::from_code(*code),
-    }
-}
-
-// What a session's own failure under a channel open came to. The one place
-// the SSH engine's error becomes this crate's.
-fn session_fault(error: &russh::Error) -> SessionFault {
-    SessionFault::from(error)
 }
