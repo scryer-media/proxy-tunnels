@@ -501,13 +501,10 @@ pub enum WireGuardCause {
     NoResolver,
     #[error("the endpoint name did not resolve in time")]
     EndpointResolveTimedOut,
-    /// The resolver given for the endpoint failed; `detail` is its own
-    /// words, shown and never read.
-    #[error("the endpoint name could not be resolved: {detail}")]
-    EndpointUnresolved {
-        kind: std::io::ErrorKind,
-        detail: String,
-    },
+    /// The resolver given for the endpoint failed, with its own error
+    /// carried whole.
+    #[error("the endpoint name could not be resolved: {0}")]
+    EndpointUnresolved(HostFault),
     /// The tunnel beneath could not resolve the endpoint's name.
     #[error("the endpoint name could not be resolved through the tunnel beneath: {0}")]
     EndpointUnresolvedBeneath(Box<TunnelError>),
