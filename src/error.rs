@@ -30,6 +30,10 @@ pub enum DialCause {
     #[error("the tunnel could not open a socket for that destination")]
     NoSocket,
     /// The destination answered the connect with a reset.
+    /// The far side could not be reached, by a tunnel that names no finer
+    /// reason.
+    #[error("the destination could not be reached")]
+    Unreachable,
     #[error("the far side refused the connection")]
     Refused,
     /// The destination did not answer the connect.
@@ -56,6 +60,7 @@ impl DialCause {
             Self::ChannelRefused(_)
             | Self::Session(_)
             | Self::Unaddressable
+            | Self::Unreachable
             | Self::NoSocket
             | Self::Refused
             | Self::NoUsableAddress

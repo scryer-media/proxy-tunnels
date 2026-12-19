@@ -542,6 +542,7 @@ fn reply_code_for(error: &TunnelError) -> u8 {
             | DialCause::ChannelSilent
             | DialCause::TunnelSilent
             | DialCause::Unaddressable
+            | DialCause::Unreachable
             | DialCause::NoSocket
             | DialCause::ConnectSilent
             | DialCause::NoUsableAddress
