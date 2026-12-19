@@ -36,7 +36,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
-use crate::error::TunnelError;
+use crate::error::{ChannelRefusal, DialCause, TunnelError};
 use crate::provider::{TunnelObserver, TunnelProvider, TunnelStream};
 
 const SOCKS5_VERSION: u8 = 0x05;
@@ -333,7 +333,7 @@ impl Socks5Front {
                 let error = TunnelError::Dial {
                     host: host.clone(),
                     port,
-                    detail: "the tunnel did not answer in time".to_string(),
+                    cause: DialCause::TunnelSilent,
                 };
                 self.report_failure(&error);
                 let _ = reply(&mut stream, REPLY_HOST_UNREACHABLE).await;
@@ -527,10 +527,26 @@ where
 /// classification in `transport_proxy` fire.
 fn reply_code_for(error: &TunnelError) -> u8 {
     match error {
-        TunnelError::Dial { detail, .. } if detail.contains("ConnectFailed") => {
-            REPLY_CONNECTION_REFUSED
-        }
-        TunnelError::Dial { .. } => REPLY_HOST_UNREACHABLE,
+        TunnelError::Dial { cause, .. } => match cause {
+            DialCause::ChannelRefused(ChannelRefusal::ConnectFailed) | DialCause::Refused => {
+                REPLY_CONNECTION_REFUSED
+            }
+            DialCause::ChannelRefused(
+                ChannelRefusal::AdministrativelyProhibited
+                | ChannelRefusal::UnknownChannelType
+                | ChannelRefusal::ResourceShortage
+                | ChannelRefusal::Other(_),
+            )
+            | DialCause::Session(_)
+            | DialCause::DestinationSilent
+            | DialCause::ChannelSilent
+            | DialCause::TunnelSilent
+            | DialCause::Unaddressable
+            | DialCause::NoSocket
+            | DialCause::ConnectSilent
+            | DialCause::NoUsableAddress
+            | DialCause::Name(_) => REPLY_HOST_UNREACHABLE,
+        },
         _ => REPLY_GENERAL_FAILURE,
     }
 }
@@ -901,7 +917,7 @@ mod tests {
         let provider = FakeProvider::failing(TunnelError::Dial {
             host: "indexer.internal".to_string(),
             port: 443,
-            detail: "ConnectFailed".to_string(),
+            cause: DialCause::ChannelRefused(ChannelRefusal::ConnectFailed),
         });
         let observer = RecordingObserver::new();
         let (addr, _shutdown) = start_front(

@@ -329,7 +329,7 @@ mod tests {
             Err(TunnelError::Dial {
                 host: host.to_string(),
                 port,
-                detail: "counting provider never dials".to_string(),
+                cause: crate::DialCause::NoSocket,
             })
         }
         fn describe(&self) -> String {

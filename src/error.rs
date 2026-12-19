@@ -2,6 +2,153 @@ use std::sync::Arc;
 
 use tokio::sync::Notify;
 
+/// Why a tunnel that was up could not open a stream to a destination.
+///
+/// A caller decides on the variant; the text is for the operator only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum DialCause {
+    /// The SSH server answered the channel open with a refusal.
+    #[error("{0}")]
+    ChannelRefused(ChannelRefusal),
+    /// The SSH session failed while the channel was being opened.
+    #[error("{0}")]
+    Session(SessionFault),
+    /// The session is alive and the server did not answer the channel open:
+    /// an sshd answers only once its own connect to the destination ends.
+    #[error("the destination did not answer in time")]
+    DestinationSilent,
+    /// The session did not answer the channel open and is not alive.
+    #[error("the tunnel did not open a channel in time")]
+    ChannelSilent,
+    /// The tunnel gave no answer to a dial within the caller's wait.
+    #[error("the tunnel did not answer in time")]
+    TunnelSilent,
+    /// The tunnel has no address in the destination's family.
+    #[error("the tunnel has no address in that destination's family, so it cannot reach it")]
+    Unaddressable,
+    /// The tunnel's stack could not open a socket for the destination.
+    #[error("the tunnel could not open a socket for that destination")]
+    NoSocket,
+    /// The destination answered the connect with a reset.
+    #[error("the far side refused the connection")]
+    Refused,
+    /// The destination did not answer the connect.
+    #[error("the tunnel did not open a connection in time")]
+    ConnectSilent,
+    /// The name resolved, and none of its addresses could be dialled.
+    #[error("the name resolved to no usable address")]
+    NoUsableAddress,
+    /// The name could not be resolved through the tunnel.
+    #[error("{0}")]
+    Name(NameFault),
+}
+
+impl DialCause {
+    /// No answer at all, as opposed to a refusal: the destination, the
+    /// tunnel or its resolver stayed silent.
+    pub const fn is_silence(self) -> bool {
+        match self {
+            Self::DestinationSilent
+            | Self::ChannelSilent
+            | Self::TunnelSilent
+            | Self::ConnectSilent
+            | Self::Name(NameFault::Unanswered) => true,
+            Self::ChannelRefused(_)
+            | Self::Session(_)
+            | Self::Unaddressable
+            | Self::NoSocket
+            | Self::Refused
+            | Self::NoUsableAddress
+            | Self::Name(
+                NameFault::NoAddress
+                | NameFault::Unknown
+                | NameFault::SlotTimedOut
+                | NameFault::ResolverStopped
+                | NameFault::TooManyQueries
+                | NameFault::Invalid
+                | NameFault::TooLong,
+            ) => false,
+        }
+    }
+}
+
+/// The reason an SSH server gave for refusing to open a channel
+/// (RFC 4254 section 5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ChannelRefusal {
+    /// The server's policy forbids forwarding to the destination.
+    #[error("the server refused to forward: administratively prohibited")]
+    AdministrativelyProhibited,
+    /// The server's own connect to the destination failed.
+    #[error("the server could not connect to the destination")]
+    ConnectFailed,
+    #[error("the server does not know this channel type")]
+    UnknownChannelType,
+    #[error("the server is short of resources")]
+    ResourceShortage,
+    /// A reason code this crate has no name for.
+    #[error("the server refused the channel with code {0}")]
+    Other(u32),
+}
+
+impl ChannelRefusal {
+    /// The RFC 4254 reason code.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::AdministrativelyProhibited => 1,
+            Self::ConnectFailed => 2,
+            Self::UnknownChannelType => 3,
+            Self::ResourceShortage => 4,
+            Self::Other(code) => code,
+        }
+    }
+
+    pub const fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::AdministrativelyProhibited,
+            2 => Self::ConnectFailed,
+            3 => Self::UnknownChannelType,
+            4 => Self::ResourceShortage,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// How an SSH session failed under a channel open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum SessionFault {
+    #[error("the SSH session was disconnected")]
+    Disconnected,
+    #[error("the SSH session timed out")]
+    TimedOut,
+    #[error("the SSH session's transport failed: {0}")]
+    Io(std::io::ErrorKind),
+    /// Any other failure of the session's protocol or state.
+    #[error("the SSH session failed")]
+    Protocol,
+}
+
+/// Why a name did not resolve through a tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum NameFault {
+    #[error("the tunnel's DNS server returned no address for this name")]
+    NoAddress,
+    #[error("the tunnel's DNS server does not know this name")]
+    Unknown,
+    #[error("the tunnel's DNS server did not answer in time")]
+    Unanswered,
+    #[error("timed out waiting for a tunnel DNS slot")]
+    SlotTimedOut,
+    #[error("the tunnel resolver stopped")]
+    ResolverStopped,
+    #[error("the tunnel has too many DNS queries in flight")]
+    TooManyQueries,
+    #[error("the name is not a valid host name")]
+    Invalid,
+    #[error("the name is too long for DNS")]
+    TooLong,
+}
+
 /// Every way a tunnel can refuse to carry traffic.
 ///
 /// The variants exist so the caller can write a *distinct* operator-facing
@@ -49,11 +196,11 @@ pub enum TunnelError {
     /// The session is up, but the far side would not open a channel to the
     /// destination (closed port, forwarding disabled, DNS failure on the
     /// server).
-    #[error("tunnel could not reach {host}:{port}: {detail}")]
+    #[error("tunnel could not reach {host}:{port}: {cause}")]
     Dial {
         host: String,
         port: u16,
-        detail: String,
+        cause: DialCause,
     },
 
     /// A WireGuard tunnel could not be brought up: the UDP socket would not

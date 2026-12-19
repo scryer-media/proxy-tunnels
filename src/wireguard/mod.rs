@@ -1383,7 +1383,7 @@ impl WireGuardTunnelProvider {
         let out_of_time = || TunnelError::Dial {
             host: host.to_string(),
             port,
-            detail: "the tunnel did not open a connection in time".to_string(),
+            cause: crate::DialCause::ConnectSilent,
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1416,7 +1416,7 @@ impl WireGuardTunnelProvider {
         let error = last.unwrap_or_else(|| TunnelError::Dial {
             host: host.to_string(),
             port,
-            detail: "the name resolved to no usable address".to_string(),
+            cause: crate::DialCause::NoUsableAddress,
         });
         // A refusal is the destination's answer and proves the tunnel works; a
         // silence might be either, so it is the only failure allowed to cost a
@@ -1453,7 +1453,7 @@ fn share_of(deadline: tokio::time::Instant, left: usize) -> Duration {
 
 /// A dial that produced no answer at all, as opposed to a refusal.
 fn is_silence(error: &TunnelError) -> bool {
-    matches!(error, TunnelError::Dial { detail, .. } if detail.contains("in time"))
+    matches!(error, TunnelError::Dial { cause, .. } if cause.is_silence())
 }
 
 /// Re-label a resolver failure with the destination the caller asked for.
@@ -1463,10 +1463,10 @@ fn is_silence(error: &TunnelError) -> bool {
 /// the one they were trying to reach.
 fn relabel(error: TunnelError, host: &str, port: u16) -> TunnelError {
     match error {
-        TunnelError::Dial { detail, .. } => TunnelError::Dial {
+        TunnelError::Dial { cause, .. } => TunnelError::Dial {
             host: host.to_string(),
             port,
-            detail,
+            cause,
         },
         other => other,
     }

@@ -59,7 +59,7 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr as SmolCidr};
 use tokio::sync::Notify;
 
-use crate::error::{SlotFreed, TunnelError};
+use crate::error::{NameFault, SlotFreed, TunnelError};
 #[cfg(any(test, feature = "test-support"))]
 use crate::wireguard::adapter::{InboundRx, OutboundTx};
 use crate::wireguard::capture::Capture;
@@ -1652,12 +1652,7 @@ impl WgStack {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            resolve_failure(
-                host,
-                "the tunnel's DNS server returned no address for this name",
-            )
-        }))
+        Err(last_error.unwrap_or_else(|| resolve_failure(host, NameFault::NoAddress)))
     }
 
     async fn query(
@@ -1670,17 +1665,15 @@ impl WgStack {
         let deadline = tokio::time::Instant::now() + timeout;
         let _permit = tokio::time::timeout_at(deadline, shared.dns_slots.acquire())
             .await
-            .map_err(|_| resolve_failure(host, "timed out waiting for a tunnel DNS slot"))?
-            .map_err(|_| resolve_failure(host, "the tunnel resolver stopped"))?;
+            .map_err(|_| resolve_failure(host, NameFault::SlotTimedOut))?
+            .map_err(|_| resolve_failure(host, NameFault::ResolverStopped))?;
         let handle = start_query(&shared, host, kind).map_err(|error| {
             resolve_failure(
                 host,
                 match error {
-                    dns::StartQueryError::NoFreeSlot => {
-                        "the tunnel has too many DNS queries in flight"
-                    }
-                    dns::StartQueryError::InvalidName => "the name is not a valid host name",
-                    dns::StartQueryError::NameTooLong => "the name is too long for DNS",
+                    dns::StartQueryError::NoFreeSlot => NameFault::TooManyQueries,
+                    dns::StartQueryError::InvalidName => NameFault::Invalid,
+                    dns::StartQueryError::NameTooLong => NameFault::TooLong,
                 },
             )
         })?;
@@ -1729,14 +1722,8 @@ impl WgStack {
         // already freed.
         let outcome = match answered {
             Ok(Ok(addresses)) => Ok(addresses),
-            Ok(Err(())) => Err(resolve_failure(
-                host,
-                "the tunnel's DNS server does not know this name",
-            )),
-            Err(_) => Err(resolve_failure(
-                host,
-                "the tunnel's DNS server did not answer in time",
-            )),
+            Ok(Err(())) => Err(resolve_failure(host, NameFault::Unknown)),
+            Err(_) => Err(resolve_failure(host, NameFault::Unanswered)),
         };
         drop(queries);
         outcome
@@ -1763,11 +1750,11 @@ fn start_query(
 /// Reported against the resolver's own port, because that is the hop that
 /// failed. [`crate::wireguard::WireGuardTunnelProvider::dial`] re-labels it
 /// with the destination the caller actually asked for.
-fn resolve_failure(host: &str, detail: &str) -> TunnelError {
+fn resolve_failure(host: &str, fault: NameFault) -> TunnelError {
     TunnelError::Dial {
         host: host.to_string(),
         port: 53,
-        detail: detail.to_string(),
+        cause: crate::DialCause::Name(fault),
     }
 }
 

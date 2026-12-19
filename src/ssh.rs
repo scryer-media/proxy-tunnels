@@ -47,7 +47,7 @@ use russh::client;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKeyOrCertificate};
 use tokio::sync::watch;
 
-use crate::error::TunnelError;
+use crate::error::{ChannelRefusal, DialCause, SessionFault, TunnelError};
 use crate::provider::{
     ED25519_ONLY_PRIVATE_KEY_MESSAGE, TunnelObserver, TunnelProvider, TunnelSpec, TunnelStream,
 };
@@ -481,13 +481,13 @@ impl SshTunnelProvider {
                 Err(ChannelFailure::Destination(TunnelError::Dial {
                     host: host.to_string(),
                     port,
-                    detail: format!("{reason:?}"),
+                    cause: DialCause::ChannelRefused(channel_refusal(&reason)),
                 }))
             }
             Ok(Err(error)) => Err(ChannelFailure::Session(TunnelError::Dial {
                 host: host.to_string(),
                 port,
-                detail: error.to_string(),
+                cause: DialCause::Session(session_fault(&error)),
             })),
             // An sshd answers only once its own connect to the destination
             // finishes, so a wait that runs out on a live session is the
@@ -495,12 +495,12 @@ impl SshTunnelProvider {
             Err(_) if session.is_alive() => Err(ChannelFailure::Destination(TunnelError::Dial {
                 host: host.to_string(),
                 port,
-                detail: "the destination did not answer in time".to_string(),
+                cause: DialCause::DestinationSilent,
             })),
             Err(_) => Err(ChannelFailure::Session(TunnelError::Dial {
                 host: host.to_string(),
                 port,
-                detail: "the tunnel did not open a channel in time".to_string(),
+                cause: DialCause::ChannelSilent,
             })),
         }
     }
@@ -2068,5 +2068,34 @@ mod tests {
             )]
         );
         provider.shutdown().await;
+    }
+}
+
+// The server's reason for refusing a channel, by its RFC 4254 code.
+fn channel_refusal(reason: &russh::ChannelOpenFailure) -> ChannelRefusal {
+    match reason {
+        russh::ChannelOpenFailure::AdministrativelyProhibited => {
+            ChannelRefusal::AdministrativelyProhibited
+        }
+        russh::ChannelOpenFailure::ConnectFailed => ChannelRefusal::ConnectFailed,
+        russh::ChannelOpenFailure::UnknownChannelType => ChannelRefusal::UnknownChannelType,
+        russh::ChannelOpenFailure::ResourceShortage => ChannelRefusal::ResourceShortage,
+        russh::ChannelOpenFailure::Other { code, .. } => ChannelRefusal::from_code(*code),
+    }
+}
+
+// What a session's own failure under a channel open came to. The one place
+// the SSH engine's error becomes this crate's.
+fn session_fault(error: &russh::Error) -> SessionFault {
+    match error {
+        russh::Error::Disconnect | russh::Error::HUP | russh::Error::SendError => {
+            SessionFault::Disconnected
+        }
+        russh::Error::ConnectionTimeout
+        | russh::Error::KeepaliveTimeout
+        | russh::Error::InactivityTimeout
+        | russh::Error::Elapsed(_) => SessionFault::TimedOut,
+        russh::Error::IO(error) => SessionFault::Io(error.kind()),
+        _ => SessionFault::Protocol,
     }
 }

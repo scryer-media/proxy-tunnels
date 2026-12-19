@@ -252,15 +252,9 @@ impl WgTcpStream {
             return Err(TunnelError::Dial {
                 host: remote.ip().to_string(),
                 port: remote.port(),
-                detail: match error {
-                    tcp::ConnectError::Unaddressable => {
-                        "the tunnel has no address in that destination's family, so it cannot \
-                         reach it"
-                            .to_string()
-                    }
-                    tcp::ConnectError::InvalidState => {
-                        "the tunnel could not open a socket for that destination".to_string()
-                    }
+                cause: match error {
+                    tcp::ConnectError::Unaddressable => crate::DialCause::Unaddressable,
+                    tcp::ConnectError::InvalidState => crate::DialCause::NoSocket,
                 },
             });
         }
@@ -308,7 +302,7 @@ impl WgTcpStream {
                 Err(TunnelError::Dial {
                     host: remote.ip().to_string(),
                     port: remote.port(),
-                    detail: "the far side refused the connection".to_string(),
+                    cause: crate::DialCause::Refused,
                 })
             }
             Err(_) => {
@@ -317,7 +311,7 @@ impl WgTcpStream {
                 Err(TunnelError::Dial {
                     host: remote.ip().to_string(),
                     port: remote.port(),
-                    detail: "the tunnel did not open a connection in time".to_string(),
+                    cause: crate::DialCause::ConnectSilent,
                 })
             }
         }

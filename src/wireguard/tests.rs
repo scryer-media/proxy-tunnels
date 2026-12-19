@@ -388,12 +388,12 @@ async fn a_name_the_peer_does_not_know_fails_with_the_resolver_saying_so() {
         .await
         .err()
         .expect("an unknown name must not dial");
-    let TunnelError::Dial { host, port, detail } = &error else {
+    let TunnelError::Dial { host, port, cause } = &error else {
         panic!("expected a dial failure, got {error}");
     };
     assert_eq!(host, "absent.tunnel.test");
     assert_eq!(*port, 80, "the caller's port, not the resolver's");
-    assert!(detail.contains("does not know this name"), "{detail}");
+    assert_eq!(*cause, crate::DialCause::Name(crate::NameFault::Unknown));
 }
 
 #[tokio::test]
@@ -970,12 +970,12 @@ async fn a_stack_with_only_ipv6_refuses_an_ipv4_destination_clearly() {
         .err()
         .expect("a v4 destination is unreachable from a v6-only stack");
 
-    let TunnelError::Dial { host, port, detail } = &error else {
+    let TunnelError::Dial { host, port, cause } = &error else {
         panic!("expected a dial failure, got {error}");
     };
     assert_eq!(host, &TEST_PEER_ADDRESS.to_string());
     assert_eq!(*port, peer.http_port());
-    assert!(detail.contains("family"), "{detail}");
+    assert_eq!(*cause, crate::DialCause::Unaddressable);
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the refusal must be immediate, not a timeout"
@@ -1741,7 +1741,7 @@ async fn resolution_and_connect_share_one_dial_budget() {
         .expect("a silent address must not connect");
     let finished = tokio::time::Instant::now();
     assert!(
-        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        matches!(&error, TunnelError::Dial { cause, .. } if cause.is_silence()),
         "{error}"
     );
     // The answer is held 3 s, so the lookup starts a fresh query each second
@@ -1976,7 +1976,7 @@ async fn a_silent_destination_on_an_old_session_keeps_the_tunnel_and_its_sockets
         .err()
         .expect("a silent destination must not connect");
     assert!(
-        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        matches!(&error, TunnelError::Dial { cause, .. } if cause.is_silence()),
         "{error}"
     );
     assert!(
@@ -2023,7 +2023,7 @@ async fn a_silent_destination_after_an_answer_through_the_tunnel_costs_no_handsh
         .err()
         .expect("a silent destination must not connect");
     assert!(
-        matches!(&error, TunnelError::Dial { detail, .. } if detail.contains("in time")),
+        matches!(&error, TunnelError::Dial { cause, .. } if cause.is_silence()),
         "{error}"
     );
     assert_eq!(peer.dns_queries(), vec!["silent.tunnel.test".to_string()]);
