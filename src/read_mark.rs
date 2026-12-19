@@ -15,24 +15,50 @@ use tokio::{
 /// Holds an endpoint stream back from being reported readable until its
 /// reader can use what is buffered.
 ///
-/// It refers to the stream's socket without keeping it open: once the stream
-/// is dropped, the socket closes and [`set`](Self::set) does nothing.
-#[derive(Clone, Debug)]
-pub struct ReadMark {
-    socket: Weak<TcpStream>,
+/// One made by [`marked`] refers to the stream's socket without keeping it
+/// open: once the stream is dropped, the socket closes and
+/// [`set`](Self::set) does nothing. One made by [`new`](Self::new) hands
+/// each mark to its stream.
+#[derive(Clone)]
+pub struct ReadMark(Target);
+
+#[derive(Clone)]
+enum Target {
+    Socket(Weak<TcpStream>),
+    Stream(Arc<dyn Fn(usize) + Send + Sync>),
+}
+
+impl std::fmt::Debug for ReadMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            Target::Socket(_) => "ReadMark(socket)",
+            Target::Stream(_) => "ReadMark(stream)",
+        })
+    }
 }
 
 impl ReadMark {
+    /// A mark for a stream that buffers in process: `set` is called with
+    /// each mark, already raised to at least 1. It must not block.
+    pub fn new(set: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        Self(Target::Stream(Arc::new(set)))
+    }
+
     /// Do not report the stream readable until `bytes` are buffered, or it
     /// ends or fails. A `bytes` of 0 counts as 1.
     ///
     /// Advisory: when the mark cannot be set, the stream wakes its reader as
     /// it would without one.
     pub fn set(&self, bytes: usize) {
-        let Some(socket) = self.socket.upgrade() else {
+        let bytes = bytes.max(1);
+        let socket = match &self.0 {
+            Target::Stream(set) => return set(bytes),
+            Target::Socket(socket) => socket,
+        };
+        let Some(socket) = socket.upgrade() else {
             return;
         };
-        let bytes = c_int::try_from(bytes.max(1)).unwrap_or(c_int::MAX);
+        let bytes = c_int::try_from(bytes).unwrap_or(c_int::MAX);
         if let Err(error) = set_receive_low_water(&socket, bytes) {
             tracing::trace!(%error, bytes, "the receive low-water mark was not set");
         }
@@ -138,9 +164,7 @@ struct MarkedTcpStream(Arc<TcpStream>);
 impl MarkedTcpStream {
     fn new(socket: TcpStream) -> (Self, ReadMark) {
         let socket = Arc::new(socket);
-        let mark = ReadMark {
-            socket: Arc::downgrade(&socket),
-        };
+        let mark = ReadMark(Target::Socket(Arc::downgrade(&socket)));
         (Self(socket), mark)
     }
 }
@@ -234,6 +258,27 @@ mod tests {
     const PIECE: usize = 1812;
     const BLOCK: usize = 16 * 1024;
 
+    impl ReadMark {
+        fn socket(&self) -> Option<Arc<TcpStream>> {
+            match &self.0 {
+                Target::Socket(socket) => socket.upgrade(),
+                Target::Stream(_) => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_made_for_a_stream_hands_it_each_mark_raised_to_one() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mark = ReadMark::new({
+            let seen = Arc::clone(&seen);
+            move |bytes| seen.lock().unwrap().push(bytes)
+        });
+        mark.clone().set(0);
+        mark.set(16384);
+        assert_eq!(*seen.lock().unwrap(), [1, 16384]);
+    }
+
     /// Counts its wakes and signals each one.
     #[derive(Default)]
     struct Wakes {
@@ -296,7 +341,7 @@ mod tests {
     /// taking them. With the mark above `bytes`, a blocking peek of exactly
     /// `bytes` returns only once all of them are there.
     fn wait_until_buffered(mark: &ReadMark, bytes: usize) {
-        let socket = mark.socket.upgrade().unwrap();
+        let socket = mark.socket().unwrap();
         let socket = socket2::SockRef::from(&*socket);
         socket.set_nonblocking(false).unwrap();
         let mut peeked = vec![MaybeUninit::uninit(); bytes];
@@ -476,7 +521,7 @@ mod tests {
         drop(stream);
         let mut byte = [0; 1];
         assert_eq!(far.read(&mut byte).await.unwrap(), 0);
-        assert!(kept.socket.upgrade().is_none());
+        assert!(kept.socket().is_none());
         kept.set(BLOCK);
     }
 }
