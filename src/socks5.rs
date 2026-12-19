@@ -89,7 +89,7 @@ impl Socks5Credentials {
             || password.len() > 255
         {
             return Err(TunnelError::Configuration(
-                "invalid internal SOCKS credential length".into(),
+                crate::ConfigFault::SocksCredentialLength,
             ));
         }
         Ok(Self { username, password })

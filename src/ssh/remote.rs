@@ -68,17 +68,13 @@ pub(super) const FORWARD_LISTEN_ADDRESS: &str = "127.0.0.1";
 /// to a program and are refused.
 pub(crate) fn posix_command_line<S: AsRef<str>>(argv: &[S]) -> Result<String, TunnelError> {
     if argv.is_empty() {
-        return Err(TunnelError::Configuration(
-            "a remote command needs at least a program name".to_string(),
-        ));
+        return Err(TunnelError::Configuration(crate::ConfigFault::CommandEmpty));
     }
     let mut line = String::from("exec");
     for argument in argv {
         let argument = argument.as_ref();
         if argument.contains('\0') {
-            return Err(TunnelError::Configuration(
-                "a remote command argument cannot contain a NUL byte".to_string(),
-            ));
+            return Err(TunnelError::Configuration(crate::ConfigFault::CommandNul));
         }
         line.push_str(" '");
         line.push_str(&argument.replace('\'', r"'\''"));
@@ -142,22 +138,17 @@ pub(super) fn shell_from_probe(answer: &str) -> RemoteShell {
 /// `cmd.exe` line and are refused.
 pub(crate) fn windows_cmd_command_line<S: AsRef<str>>(argv: &[S]) -> Result<String, TunnelError> {
     if argv.is_empty() {
-        return Err(TunnelError::Configuration(
-            "a remote command needs at least a program name".to_string(),
-        ));
+        return Err(TunnelError::Configuration(crate::ConfigFault::CommandEmpty));
     }
     if argv[0].as_ref().contains('"') {
-        return Err(TunnelError::Configuration(
-            "a remote program name cannot contain a double quote on a Windows server".to_string(),
-        ));
+        return Err(TunnelError::Configuration(crate::ConfigFault::ProgramQuote));
     }
     let mut line = String::new();
     for argument in argv {
         let argument = argument.as_ref();
         if argument.contains(['\0', '\r', '\n']) {
             return Err(TunnelError::Configuration(
-                "a remote command argument cannot contain a NUL byte or a line break on a Windows server"
-                    .to_string(),
+                crate::ConfigFault::CommandLineBreak,
             ));
         }
         let mut quoted = String::from("\"");
@@ -288,11 +279,11 @@ impl Endpoint {
         }
     }
 
-    pub(super) fn connection_lost(&self, detail: impl Into<String>) -> TunnelError {
+    pub(super) fn connection_lost(&self, cause: crate::LostCause) -> TunnelError {
         TunnelError::ConnectionLost {
             host: self.host.clone(),
             port: self.port,
-            detail: detail.into(),
+            cause,
         }
     }
 }
@@ -407,9 +398,9 @@ impl RemoteCommand {
         }
         let outcome = match self.exit.take() {
             Some(exit) => exit.await.unwrap_or_else(|_| {
-                Err(self.endpoint.connection_lost("the command was abandoned"))
+                Err(self.endpoint.connection_lost(crate::LostCause::Abandoned))
             }),
-            None => Err(self.endpoint.connection_lost("the command was abandoned")),
+            None => Err(self.endpoint.connection_lost(crate::LostCause::Abandoned)),
         };
         self.outcome = Some(outcome.clone());
         outcome
@@ -420,7 +411,7 @@ impl RemoteCommand {
         self.write
             .signal(signal.to_sig())
             .await
-            .map_err(|_| self.endpoint.connection_lost("the session is gone"))
+            .map_err(|_| self.endpoint.connection_lost(crate::LostCause::SessionGone))
     }
 
     /// Ask the server to end the command: send `TERM`, then close the
@@ -442,7 +433,7 @@ impl RemoteCommand {
             .write
             .close()
             .await
-            .map_err(|_| self.endpoint.connection_lost("the session is gone"));
+            .map_err(|_| self.endpoint.connection_lost(crate::LostCause::SessionGone));
         self.close.closing.send_replace(true);
         closed
     }
@@ -544,7 +535,7 @@ async fn pump(
     let cut_short = if closed {
         endpoint.channel_closed()
     } else {
-        endpoint.connection_lost("the connection ended while the command was running")
+        endpoint.connection_lost(crate::LostCause::DuringCommand)
     };
     // The exit report goes first, so `wait` never depends on a stream
     // somebody has stopped reading.
@@ -766,10 +757,10 @@ impl RemoteForward {
         tokio::select! {
             biased;
             connection = self.incoming.recv() => connection
-                .ok_or_else(|| self.endpoint.connection_lost("the forward is gone")),
+                .ok_or_else(|| self.endpoint.connection_lost(crate::LostCause::ForwardGone)),
             _ = self.alive.changed() => Err(self
                 .endpoint
-                .connection_lost("the connection ended while the forward was open")),
+                .connection_lost(crate::LostCause::DuringForward)),
         }
     }
 }

@@ -23,7 +23,7 @@ impl Http3ProxyCredentials {
                 .any(char::is_control)
         {
             return Err(TunnelError::Configuration(
-                "invalid HTTP/3 proxy credentials".into(),
+                crate::ConfigFault::Http3Credentials,
             ));
         }
         Ok(Self { username, password })
@@ -63,9 +63,7 @@ impl Http3TunnelSpec {
     pub(super) fn validate(&self) -> Result<(), TunnelError> {
         authority(&self.host, self.port)?;
         if self.request_timeout.is_zero() || self.request_timeout > Duration::from_secs(300) {
-            return Err(TunnelError::Configuration(
-                "HTTP/3 request timeout must be within (0, 300] seconds".into(),
-            ));
+            return Err(TunnelError::Configuration(crate::ConfigFault::Http3Timeout));
         }
         Ok(())
     }
@@ -85,7 +83,7 @@ pub(super) fn authority(host: &str, port: u16) -> Result<http::uri::Authority, T
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
     if !valid {
         return Err(TunnelError::Configuration(
-            "invalid HTTP/3 tunnel host or port".into(),
+            crate::ConfigFault::Http3Endpoint,
         ));
     }
     let value = if matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(_))) {
@@ -95,5 +93,5 @@ pub(super) fn authority(host: &str, port: u16) -> Result<http::uri::Authority, T
     };
     value
         .parse()
-        .map_err(|_| TunnelError::Configuration("invalid CONNECT authority".into()))
+        .map_err(|_| TunnelError::Configuration(crate::ConfigFault::Http3Authority))
 }

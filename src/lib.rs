@@ -54,7 +54,13 @@ pub mod wireguard;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use error::{ChannelRefusal, DialCause, NameFault, SessionFault, SlotFreed, TunnelError};
+#[cfg(feature = "http3")]
+pub use error::Http3Cause;
+pub use error::{
+    AddressFault, AuthCause, ChannelRefusal, ConfigFault, ConnectCause, DialCause, EngineFault,
+    ExecRefusal, ForwardRefusal, HostFault, KeyFault, KeyRole, LostCause, NameFault, SessionFault,
+    SlotFreed, TunnelError, WireGuardCause,
+};
 #[cfg(feature = "http3")]
 pub use http3::{Http3ProxyCredentials, Http3TunnelProvider, Http3TunnelSpec};
 pub use provider::{

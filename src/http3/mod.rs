@@ -128,20 +128,20 @@ impl Http3TunnelProvider {
         spec.validate()?;
         if roots.is_empty() {
             return Err(TunnelError::Configuration(
-                "HTTP/3 proxy trust store is empty".into(),
+                crate::ConfigFault::Http3TrustEmpty,
             ));
         }
         let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| TunnelError::Configuration("HTTP/3 requires TLS 1.3".into()))?
+        .map_err(|_| TunnelError::Configuration(crate::ConfigFault::Http3Tls13))?
         .with_root_certificates(roots)
         .with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.enable_early_data = false;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-            .map_err(|_| TunnelError::Configuration("could not configure HTTP/3 TLS".into()))?;
+            .map_err(|_| TunnelError::Configuration(crate::ConfigFault::Http3TlsConfig))?;
         let mut transport = quinn::TransportConfig::default();
         transport.stream_receive_window((2u32 * 1024 * 1024).into());
         transport.receive_window((32u32 * 1024 * 1024).into());
@@ -184,11 +184,11 @@ impl Http3TunnelProvider {
         self
     }
 
-    fn connect_error(&self, detail: &str) -> TunnelError {
+    fn connect_error(&self, cause: crate::Http3Cause) -> TunnelError {
         TunnelError::Http3Connect {
             host: self.spec.host.clone(),
             port: self.spec.port,
-            detail: detail.into(),
+            cause,
         }
     }
 
@@ -198,7 +198,7 @@ impl Http3TunnelProvider {
     async fn session(&self, deadline: tokio::time::Instant) -> Result<Arc<Session>, TunnelError> {
         let _connecting = tokio::time::timeout_at(deadline, self.connect_lock.lock())
             .await
-            .map_err(|_| self.connect_error("HTTP/3 dial deadline exceeded"))?;
+            .map_err(|_| self.connect_error(crate::Http3Cause::Deadline))?;
         {
             let mut sessions = self.sessions.lock().expect("HTTP/3 sessions lock");
             if let Some(session) = &sessions.current
@@ -221,14 +221,12 @@ impl Http3TunnelProvider {
             vec![SocketAddr::new(ip, self.spec.port)]
         } else {
             let Some(resolver) = &self.endpoint_resolver else {
-                return Err(
-                    self.connect_error("proxy endpoint is a name and no resolver was given for it")
-                );
+                return Err(self.connect_error(crate::Http3Cause::NoResolver));
             };
             tokio::time::timeout_at(deadline, resolver.resolve(host))
                 .await
-                .map_err(|_| self.connect_error("HTTP/3 dial deadline exceeded"))?
-                .map_err(|_| self.connect_error("proxy endpoint DNS lookup failed"))?
+                .map_err(|_| self.connect_error(crate::Http3Cause::Deadline))?
+                .map_err(|_| self.connect_error(crate::Http3Cause::EndpointLookupFailed))?
                 .into_iter()
                 .take(8)
                 .map(|ip| SocketAddr::new(ip, self.spec.port))
@@ -244,20 +242,20 @@ impl Http3TunnelProvider {
         addresses: &[SocketAddr],
         deadline: tokio::time::Instant,
     ) -> Result<Arc<Session>, TunnelError> {
-        let mut last = self.connect_error("proxy endpoint has no addresses");
+        let mut last = self.connect_error(crate::Http3Cause::EndpointNoAddress);
         for (index, &address) in addresses.iter().enumerate() {
             // Share the remaining dial budget so one unresponsive address cannot
             // starve later resolver results. A lone address keeps the full budget.
             let now = tokio::time::Instant::now();
             let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
-                return Err(self.connect_error("HTTP/3 dial deadline exceeded"));
+                return Err(self.connect_error(crate::Http3Cause::Deadline));
             }
             let attempt_deadline = now + remaining / (addresses.len() - index) as u32;
             // A socket this host cannot open for one address (no IPv6 route,
             // say) is that address's failure, not the proxy's: try the next.
             let Ok(socket) = self.udp_factory.bind(address) else {
-                last = self.connect_error("could not bind QUIC UDP socket");
+                last = self.connect_error(crate::Http3Cause::Bind);
                 continue;
             };
             let source = socket
@@ -270,12 +268,12 @@ impl Http3TunnelProvider {
                 socket,
                 Arc::new(quinn::TokioRuntime),
             ) else {
-                last = self.connect_error("could not create QUIC endpoint");
+                last = self.connect_error(crate::Http3Cause::Endpoint);
                 continue;
             };
             let connecting = endpoint
                 .connect_with(self.config.clone(), address, host)
-                .map_err(|_| self.connect_error("invalid QUIC endpoint configuration"))?;
+                .map_err(|_| self.connect_error(crate::Http3Cause::EndpointConfiguration))?;
             let connection = match tokio::time::timeout_at(attempt_deadline, connecting).await {
                 Ok(Ok(connection)) => connection,
                 Ok(Err(quinn::ConnectionError::TransportError(error)))
@@ -289,12 +287,12 @@ impl Http3TunnelProvider {
                 }
                 Ok(Err(_)) => {
                     endpoint.close(0u32.into(), b"handshake failed");
-                    last = self.connect_error("QUIC handshake failed");
+                    last = self.connect_error(crate::Http3Cause::Handshake);
                     continue;
                 }
                 Err(_) => {
                     endpoint.close(0u32.into(), b"address attempt timed out");
-                    last = self.connect_error("QUIC address attempt deadline exceeded");
+                    last = self.connect_error(crate::Http3Cause::AttemptDeadline);
                     continue;
                 }
             };
@@ -308,7 +306,7 @@ impl Http3TunnelProvider {
                     Ok(Ok(initialized)) => initialized,
                     _ => {
                         endpoint.close(0u32.into(), b"HTTP/3 initialization failed");
-                        last = self.connect_error("HTTP/3 initialization failed or timed out");
+                        last = self.connect_error(crate::Http3Cause::Initialization);
                         continue;
                     }
                 };
@@ -327,7 +325,7 @@ impl Http3TunnelProvider {
             });
             let mut sessions = self.sessions.lock().expect("HTTP/3 sessions lock");
             if *self.stop.borrow() {
-                return Err(self.connect_error("provider stopped"));
+                return Err(self.connect_error(crate::Http3Cause::Stopped));
             }
             sessions.all.push(Arc::downgrade(&session));
             sessions.current = Some(session.clone());
@@ -366,7 +364,7 @@ impl TunnelProvider for Http3TunnelProvider {
         let authority = spec::authority(host, port)?;
         let mut stop = self.stop.subscribe();
         if *stop.borrow() {
-            return Err(self.connect_error("provider stopped"));
+            return Err(self.connect_error(crate::Http3Cause::Stopped));
         }
         let deadline = tokio::time::Instant::now() + self.spec.request_timeout;
         let dial = async {
@@ -375,7 +373,7 @@ impl TunnelProvider for Http3TunnelProvider {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| self.connect_error("provider stopped"))?;
+                .map_err(|_| self.connect_error(crate::Http3Cause::Stopped))?;
             let connect_request = || {
                 let mut request = http::Request::builder()
                     .method(http::Method::CONNECT)
@@ -387,7 +385,7 @@ impl TunnelProvider for Http3TunnelProvider {
                 }
                 request
                     .body(())
-                    .map_err(|_| TunnelError::Configuration("invalid CONNECT request".into()))
+                    .map_err(|_| TunnelError::Configuration(crate::ConfigFault::Http3Request))
             };
             let mut session = self.session(deadline).await?;
             let mut repeated = false;
@@ -398,9 +396,7 @@ impl TunnelProvider for Http3TunnelProvider {
                     Err(_) => {
                         session.retiring.store(true, Ordering::Release);
                         if repeated {
-                            return Err(
-                                self.connect_error("HTTP/3 connection cannot open a new stream")
-                            );
+                            return Err(self.connect_error(crate::Http3Cause::NoStream));
                         }
                         // A session past GOAWAY still looks usable until a
                         // request is refused. Nothing reached the proxy, so
@@ -418,7 +414,7 @@ impl TunnelProvider for Http3TunnelProvider {
                     .expect("pending request")
                     .recv_response()
                     .await
-                    .map_err(|_| self.connect_error("invalid or interrupted CONNECT response"))?;
+                    .map_err(|_| self.connect_error(crate::Http3Cause::Response))?;
                 // HTTP/3 permits interim headers, but never Switching Protocols.
                 // All header sections remain within the original dial deadline.
                 if !response.status().is_informational()
@@ -437,13 +433,13 @@ impl TunnelProvider for Http3TunnelProvider {
                 session,
                 permit,
             )
-            .map_err(|_| self.connect_error("provider stopped"))?;
+            .map_err(|_| self.connect_error(crate::Http3Cause::Stopped))?;
             Ok(Box::new(stream) as Box<dyn TunnelStream>)
         };
         tokio::select! {
             biased;
-            _ = stop.changed() => Err(self.connect_error("provider stopped")),
-            result = tokio::time::timeout_at(deadline, dial) => result.unwrap_or_else(|_| Err(self.connect_error("HTTP/3 dial deadline exceeded"))),
+            _ = stop.changed() => Err(self.connect_error(crate::Http3Cause::Stopped)),
+            result = tokio::time::timeout_at(deadline, dial) => result.unwrap_or_else(|_| Err(self.connect_error(crate::Http3Cause::Deadline))),
         }
     }
 

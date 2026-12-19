@@ -34,11 +34,14 @@ impl SystemEndpointTransport {
             .map_err(|error| TunnelError::Connect {
                 host: host.into(),
                 port,
-                detail: error.to_string(),
+                cause: crate::ConnectCause::Io {
+                    kind: error.kind(),
+                    code: error.raw_os_error(),
+                },
             })?;
         stream
             .set_nodelay(true)
-            .map_err(|error| TunnelError::Engine(error.to_string()))?;
+            .map_err(|error| TunnelError::Engine(crate::EngineFault::Socket(error.kind())))?;
         Ok(stream)
     }
 }

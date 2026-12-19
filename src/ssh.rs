@@ -48,9 +48,7 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKeyOrCertificate};
 use tokio::sync::watch;
 
 use crate::error::{ChannelRefusal, DialCause, SessionFault, TunnelError};
-use crate::provider::{
-    ED25519_ONLY_PRIVATE_KEY_MESSAGE, TunnelObserver, TunnelProvider, TunnelSpec, TunnelStream,
-};
+use crate::provider::{TunnelObserver, TunnelProvider, TunnelSpec, TunnelStream};
 
 mod remote;
 
@@ -189,7 +187,7 @@ impl SshTunnelProvider {
     async fn connect(&self) -> Result<SshSession, TunnelError> {
         if self.spec.private_key_pem.trim().is_empty() {
             return Err(TunnelError::Configuration(
-                "SSH tunnels require an Ed25519 or ssh-mldsa44-ed25519 private key; password authentication is no longer supported".to_string(),
+                crate::ConfigFault::SshKeyMissing,
             ));
         }
         let private_key = decode_private_key(
@@ -210,39 +208,34 @@ impl SshTunnelProvider {
             // `hash_alg` is only meaningful for RSA keys, which this build
             // does not accept.
             let credential = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None);
-            let detail = match session
+            let cause = match session
                 .handle
                 .authenticate_publickey(self.spec.username.clone(), credential)
                 .await
             {
                 Ok(result) if result.success() => return Ok(session),
-                Ok(_) => "the server rejected the private key".to_string(),
-                Err(error) => error.to_string(),
+                Ok(_) => crate::AuthCause::KeyRejected,
+                Err(error) => crate::AuthCause::Session(SessionFault::from(&error)),
             };
             Err(TunnelError::Auth {
                 username: self.spec.username.clone(),
                 host: self.spec.host.clone(),
                 port: self.spec.port,
-                detail: if detail.is_empty() {
-                    "no configured credential was accepted".to_string()
-                } else {
-                    detail
-                },
+                cause,
             })
         })
         .await
         .map_err(|_| TunnelError::Connect {
             host: self.spec.host.clone(),
             port: self.spec.port,
-            detail: "the server did not complete the handshake and authentication in time"
-                .to_string(),
+            cause: crate::ConnectCause::HandshakeTimedOut,
         })??;
 
         let (fingerprint, algorithm) = presented
             .lock()
             .expect("presented host key")
             .take()
-            .ok_or_else(|| TunnelError::Engine("SSH server has no verified host key".into()))?;
+            .ok_or_else(|| TunnelError::Engine(crate::EngineFault::NoVerifiedHostKey))?;
         self.observer
             .authorize_host_key(&self.spec.proxy_config_id, &fingerprint)?;
 
@@ -394,7 +387,12 @@ impl SshTunnelProvider {
             Err(error) => Err(TunnelError::Connect {
                 host: self.spec.host.clone(),
                 port: self.spec.port,
-                detail: error.to_string(),
+                cause: match error {
+                    TunnelError::Engine(crate::EngineFault::Ssh(fault)) => {
+                        crate::ConnectCause::Session(fault)
+                    }
+                    beneath => crate::ConnectCause::Beneath(Box::new(beneath)),
+                },
             }),
         }
     }
@@ -406,7 +404,7 @@ impl SshTunnelProvider {
             .expect("host key state")
             .fingerprint
             .clone()
-            .ok_or_else(|| TunnelError::Engine("SSH server has no verified host key".into()))?;
+            .ok_or_else(|| TunnelError::Engine(crate::EngineFault::NoVerifiedHostKey))?;
         self.observer
             .authorize_host_key(&self.spec.proxy_config_id, &fingerprint)
     }
@@ -419,7 +417,7 @@ impl SshTunnelProvider {
     async fn session(&self) -> Result<Arc<SshSession>, TunnelError> {
         let mut guard = self.session.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(TunnelError::Engine("tunnel provider stopped".into()));
+            return Err(TunnelError::Engine(crate::EngineFault::ProviderStopped));
         }
         // A session whose connection already ended is replaced here rather
         // than handed to a request that would only find that out.
@@ -441,7 +439,7 @@ impl SshTunnelProvider {
     ) -> Result<Arc<SshSession>, TunnelError> {
         let mut guard = self.session.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(TunnelError::Engine("tunnel provider stopped".into()));
+            return Err(TunnelError::Engine(crate::EngineFault::ProviderStopped));
         }
         if let Some(current) = guard.as_ref()
             && !Arc::ptr_eq(current, stale)
@@ -573,10 +571,10 @@ impl SshTunnelProvider {
             RemoteShell::Posix => remote::posix_command_line(argv)?,
             RemoteShell::WindowsCmd => remote::windows_cmd_command_line(argv)?,
             RemoteShell::PowerShell => {
-                return Err(TunnelError::Configuration(format!(
-                    "the SSH server at {}:{} runs commands with PowerShell, which remote commands do not support; set its default shell to cmd.exe",
-                    self.spec.host, self.spec.port
-                )));
+                return Err(TunnelError::Configuration(crate::ConfigFault::PowerShell {
+                    host: self.spec.host.clone(),
+                    port: self.spec.port,
+                }));
             }
         };
         self.on_session(|session| {
@@ -634,12 +632,13 @@ impl SshTunnelProvider {
         .await;
         match read {
             Ok(Ok(_)) => Ok(remote::shell_from_probe(&String::from_utf8_lossy(&answer))),
-            Ok(Err(error)) => Err(tunnel_error_of(&error)
-                .cloned()
-                .unwrap_or_else(|| self.remote_endpoint().connection_lost(error.to_string()))),
+            Ok(Err(error)) => Err(tunnel_error_of(&error).cloned().unwrap_or_else(|| {
+                self.remote_endpoint()
+                    .connection_lost(crate::LostCause::Io(error.kind()))
+            })),
             Err(_) => Err(self
                 .remote_endpoint()
-                .connection_lost("the server did not answer the shell probe in time")),
+                .connection_lost(crate::LostCause::ShellProbeSilent)),
         }
     }
 
@@ -662,23 +661,23 @@ impl SshTunnelProvider {
                 return Err(ChannelFailure::Destination(TunnelError::ExecRefused {
                     host: endpoint.host,
                     port: endpoint.port,
-                    detail: format!("the server refused a session channel: {reason:?}"),
+                    refusal: crate::ExecRefusal::Channel(channel_refusal(&reason)),
                 }));
             }
             Ok(Err(error)) => {
-                return Err(ChannelFailure::Session(
-                    endpoint.connection_lost(error.to_string()),
-                ));
+                return Err(ChannelFailure::Session(endpoint.connection_lost(
+                    crate::LostCause::Session(SessionFault::from(&error)),
+                )));
             }
             // A live session that stays silent is not cured by a new one.
             Err(_) if session.is_alive() => {
                 return Err(ChannelFailure::Destination(
-                    endpoint.connection_lost("the server did not open a channel in time"),
+                    endpoint.connection_lost(crate::LostCause::ChannelSilent),
                 ));
             }
             Err(_) => {
                 return Err(ChannelFailure::Session(
-                    endpoint.connection_lost("the server did not open a channel in time"),
+                    endpoint.connection_lost(crate::LostCause::ChannelSilent),
                 ));
             }
         };
@@ -688,7 +687,10 @@ impl SshTunnelProvider {
                 .exec(true, command.as_bytes())
                 .await
                 .map_err(|error| {
-                    ChannelFailure::Session(endpoint.connection_lost(error.to_string()))
+                    ChannelFailure::Session(
+                        endpoint
+                            .connection_lost(crate::LostCause::Session(SessionFault::from(&error))),
+                    )
                 })?;
             // Anything the server sends before its answer belongs to the
             // command and is handed on in order.
@@ -700,7 +702,7 @@ impl SshTunnelProvider {
                         return Err(ChannelFailure::Destination(TunnelError::ExecRefused {
                             host: endpoint.host.clone(),
                             port: endpoint.port,
-                            detail: "the server refused the exec request".to_string(),
+                            refusal: crate::ExecRefusal::Request,
                         }));
                     }
                     Some(ChannelMsg::Close) => {
@@ -713,9 +715,9 @@ impl SshTunnelProvider {
                     // final, never retried on a new session, or it could run
                     // twice.
                     None => {
-                        return Err(ChannelFailure::Destination(endpoint.connection_lost(
-                            "the connection ended before the server answered the exec request",
-                        )));
+                        return Err(ChannelFailure::Destination(
+                            endpoint.connection_lost(crate::LostCause::ExecUnanswered),
+                        ));
                     }
                     Some(message) => early.push(message),
                 }
@@ -724,9 +726,9 @@ impl SshTunnelProvider {
         .await
         .unwrap_or_else(|_| {
             // Final for the same reason: the command may be running.
-            Err(ChannelFailure::Destination(endpoint.connection_lost(
-                "the server did not answer the exec request in time",
-            )))
+            Err(ChannelFailure::Destination(
+                endpoint.connection_lost(crate::LostCause::ExecSilent),
+            ))
         });
         match requested {
             Ok(early) => Ok(RemoteCommand::start(read, write, early, endpoint)),
@@ -757,11 +759,11 @@ impl SshTunnelProvider {
         self.authorize_host_key()
             .map_err(ChannelFailure::Destination)?;
         let endpoint = self.remote_endpoint();
-        let refused = |detail: &str| {
+        let refused = |refusal| {
             ChannelFailure::Destination(TunnelError::ForwardRefused {
                 host: endpoint.host.clone(),
                 port: endpoint.port,
-                detail: detail.to_string(),
+                refusal,
             })
         };
         let requested = tokio::time::timeout(
@@ -774,27 +776,27 @@ impl SshTunnelProvider {
         let port = match requested {
             Ok(Ok(port)) => port,
             Ok(Err(russh::Error::RequestDenied)) => {
-                return Err(refused("the server denied the tcpip-forward request"));
+                return Err(refused(crate::ForwardRefusal::Denied));
             }
             Ok(Err(error)) => {
-                return Err(ChannelFailure::Session(
-                    endpoint.connection_lost(error.to_string()),
-                ));
+                return Err(ChannelFailure::Session(endpoint.connection_lost(
+                    crate::LostCause::Session(SessionFault::from(&error)),
+                )));
             }
             // A live session that stays silent is not cured by a new one.
             Err(_) if session.is_alive() => {
-                return Err(ChannelFailure::Destination(endpoint.connection_lost(
-                    "the server did not answer the tcpip-forward request in time",
-                )));
+                return Err(ChannelFailure::Destination(
+                    endpoint.connection_lost(crate::LostCause::ForwardSilent),
+                ));
             }
             Err(_) => {
-                return Err(ChannelFailure::Session(endpoint.connection_lost(
-                    "the server did not answer the tcpip-forward request in time",
-                )));
+                return Err(ChannelFailure::Session(
+                    endpoint.connection_lost(crate::LostCause::ForwardSilent),
+                ));
             }
         };
         let Some(listening) = u16::try_from(port).ok().filter(|port| *port != 0) else {
-            return Err(refused("the server did not report the port it chose"));
+            return Err(refused(crate::ForwardRefusal::NoPort));
         };
         let (sender, incoming) = remote::forward_backlog();
         session
@@ -1039,20 +1041,21 @@ pub(crate) fn decode_private_key(
 ) -> Result<PrivateKey, TunnelError> {
     let key = russh::keys::decode_secret_key(pem.trim(), passphrase).map_err(|error| {
         TunnelError::Configuration(match error {
-            russh::keys::Error::KeyIsEncrypted => {
-                "the private key is passphrase-protected; supply the passphrase".to_string()
-            }
+            russh::keys::Error::KeyIsEncrypted => crate::ConfigFault::SshKeyPassphrase,
             russh::keys::Error::UnsupportedKeyType { .. } => {
-                ED25519_ONLY_PRIVATE_KEY_MESSAGE.to_string()
+                crate::ConfigFault::SshKeyUnsupported { algorithm: None }
             }
-            other => format!("the private key could not be read: {other}"),
+            other => crate::ConfigFault::SshKeyUnreadable {
+                detail: other.to_string(),
+            },
         })
     })?;
     if !is_supported_private_key(&key.algorithm()) {
-        return Err(TunnelError::Configuration(format!(
-            "{ED25519_ONLY_PRIVATE_KEY_MESSAGE} (this key is {})",
-            key.algorithm().as_str()
-        )));
+        return Err(TunnelError::Configuration(
+            crate::ConfigFault::SshKeyUnsupported {
+                algorithm: Some(key.algorithm().as_str().to_owned()),
+            },
+        ));
     }
     Ok(key)
 }
@@ -1091,9 +1094,7 @@ mod tests {
             .expect_err("passphrase required");
         assert_eq!(
             error,
-            TunnelError::Configuration(
-                "the private key is passphrase-protected; supply the passphrase".to_string()
-            )
+            TunnelError::Configuration(crate::ConfigFault::SshKeyPassphrase)
         );
     }
 
@@ -1116,23 +1117,19 @@ mod tests {
             .expect_err("passphrase required");
         assert_eq!(
             error,
-            TunnelError::Configuration(
-                "the private key is passphrase-protected; supply the passphrase".to_string()
-            )
+            TunnelError::Configuration(crate::ConfigFault::SshKeyPassphrase)
         );
     }
 
     #[test]
     fn a_non_ed25519_key_is_rejected_with_the_operator_facing_message() {
         let error = decode_private_key(ECDSA_P256_PEM, None).expect_err("not ed25519");
-        let TunnelError::Configuration(message) = error else {
-            panic!("expected a configuration error");
-        };
-        assert!(
-            message.starts_with(ED25519_ONLY_PRIVATE_KEY_MESSAGE),
-            "{message}"
+        assert_eq!(
+            error,
+            TunnelError::Configuration(crate::ConfigFault::SshKeyUnsupported {
+                algorithm: Some("ecdsa-sha2-nistp256".into()),
+            })
         );
-        assert!(message.contains("ecdsa-sha2-nistp256"), "{message}");
     }
 
     /// Records what the engine reported, so the TOFU pin can be asserted.
@@ -1760,9 +1757,7 @@ mod tests {
         };
         assert_eq!(
             error,
-            TunnelError::Configuration(
-                "SSH tunnels require an Ed25519 or ssh-mldsa44-ed25519 private key; password authentication is no longer supported".to_string()
-            )
+            TunnelError::Configuration(crate::ConfigFault::SshKeyMissing)
         );
     }
 
@@ -2011,7 +2006,13 @@ mod tests {
         let (first, ()) = tokio::join!(provider.prepare(), asked.notified());
         let error = first.expect_err("a withheld authentication reply must not connect");
         assert!(
-            matches!(&error, TunnelError::Connect { detail, .. } if detail.contains("in time")),
+            matches!(
+                &error,
+                TunnelError::Connect {
+                    cause: crate::ConnectCause::HandshakeTimedOut,
+                    ..
+                }
+            ),
             "{error}"
         );
         assert!(observer.pins.lock().expect("pins").is_empty());
@@ -2087,15 +2088,5 @@ fn channel_refusal(reason: &russh::ChannelOpenFailure) -> ChannelRefusal {
 // What a session's own failure under a channel open came to. The one place
 // the SSH engine's error becomes this crate's.
 fn session_fault(error: &russh::Error) -> SessionFault {
-    match error {
-        russh::Error::Disconnect | russh::Error::HUP | russh::Error::SendError => {
-            SessionFault::Disconnected
-        }
-        russh::Error::ConnectionTimeout
-        | russh::Error::KeepaliveTimeout
-        | russh::Error::InactivityTimeout
-        | russh::Error::Elapsed(_) => SessionFault::TimedOut,
-        russh::Error::IO(error) => SessionFault::Io(error.kind()),
-        _ => SessionFault::Protocol,
-    }
+    SessionFault::from(error)
 }

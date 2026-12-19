@@ -847,9 +847,9 @@ impl StackInner {
     pub(crate) fn take_listen_port(&mut self, port: u16) -> Result<u16, TunnelError> {
         let port = if port != 0 {
             if self.listen_ports.contains(&port) {
-                return Err(TunnelError::Engine(format!(
-                    "the tunnel already listens on port {port}"
-                )));
+                return Err(TunnelError::Engine(crate::EngineFault::ListenPortTaken {
+                    port,
+                }));
             }
             port
         } else {
@@ -861,9 +861,7 @@ impl StackInner {
             (0..span)
                 .map(|step| EPHEMERAL_FIRST + ((start + step) % span) as u16)
                 .find(|port| !self.listen_ports.contains(port))
-                .ok_or_else(|| {
-                    TunnelError::Engine("the tunnel has no free port left to listen on".to_string())
-                })?
+                .ok_or_else(|| TunnelError::Engine(crate::EngineFault::NoListenPort))?
         };
         self.listen_ports.insert(port);
         Ok(port)
@@ -881,9 +879,9 @@ impl StackInner {
     pub(crate) fn take_udp_port(&mut self, port: u16) -> Result<u16, TunnelError> {
         let port = if port != 0 {
             if self.udp_ports.contains(&port) {
-                return Err(TunnelError::Engine(format!(
-                    "the tunnel already has a UDP socket on port {port}"
-                )));
+                return Err(TunnelError::Engine(crate::EngineFault::UdpPortTaken {
+                    port,
+                }));
             }
             port
         } else {
@@ -896,9 +894,7 @@ impl StackInner {
                     break;
                 }
             }
-            free.ok_or_else(|| {
-                TunnelError::Engine("the tunnel has no free UDP port left".to_string())
-            })?
+            free.ok_or_else(|| TunnelError::Engine(crate::EngineFault::NoUdpPort))?
         };
         self.udp_ports.insert(port);
         Ok(port)
@@ -1552,7 +1548,7 @@ impl WgStack {
         send: UdpQueue,
     ) -> Result<WgUdpSocket, TunnelError> {
         if self.shared.is_stopped() {
-            return Err(TunnelError::Engine("the tunnel has stopped".to_string()));
+            return Err(TunnelError::Engine(crate::EngineFault::Stopped));
         }
         let slot = self.shared.claim_socket()?;
         let socket = WgUdpSocket::bind(Arc::clone(&self.shared), port, receive, send)?;
@@ -1610,20 +1606,13 @@ impl WgStack {
             // silently point at *this* machine — the one thing a tunnel exists
             // to avoid.
             return Err(TunnelError::Configuration(
-                "`localhost` cannot be resolved through a WireGuard tunnel: it would name this \
-                 machine, not the far side; use the far side's tunnel address instead"
-                    .to_string(),
+                crate::ConfigFault::LocalhostThroughTunnel,
             ));
         }
 
         let config = self.shared.config();
         if config.dns_servers.is_empty() {
-            return Err(TunnelError::Configuration(
-                "the tunnel has no DNS server configured, so names cannot be resolved on the far \
-                 side; add the `DNS` line from the WireGuard configuration, or address the \
-                 destination by IP"
-                    .to_string(),
-            ));
+            return Err(TunnelError::Configuration(crate::ConfigFault::NoDns));
         }
 
         // Ask for the family the interface can actually source packets from,
@@ -2586,7 +2575,10 @@ mod resource_tests {
         };
         assert_eq!(listener.local_addr().port(), 7000);
         assert!(
-            matches!(&refused, TunnelError::Engine(detail) if detail.contains("already listens on port 7000")),
+            matches!(
+                &refused,
+                TunnelError::Engine(crate::EngineFault::ListenPortTaken { port: 7000 })
+            ),
             "{refused}"
         );
         assert_eq!(open_slots(&stack), 2, "the refused listener holds nothing");

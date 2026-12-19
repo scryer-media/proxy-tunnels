@@ -887,7 +887,7 @@ fn smoltcp_duration(duration: Duration) -> smoltcp::time::Duration {
 }
 
 fn stopped() -> TunnelError {
-    TunnelError::Engine("the tunnel has stopped".to_string())
+    TunnelError::Engine(crate::EngineFault::Stopped)
 }
 
 /// Add one socket listening on `port`, holding `buffers` or the stack's
@@ -906,11 +906,9 @@ fn listen_on(
     )));
     match socket.listen(port) {
         Ok(()) => Ok(handle),
-        Err(error) => {
+        Err(_) => {
             stack.discard(handle);
-            Err(TunnelError::Engine(format!(
-                "the tunnel could not listen on port {port}: {error:?}"
-            )))
+            Err(TunnelError::Engine(crate::EngineFault::Listen { port }))
         }
     }
 }

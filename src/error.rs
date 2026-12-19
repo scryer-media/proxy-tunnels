@@ -123,10 +123,178 @@ pub enum SessionFault {
     TimedOut,
     #[error("the SSH session's transport failed: {0}")]
     Io(std::io::ErrorKind),
+    #[error("the server speaks no SSH version this client accepts")]
+    Version,
+    #[error("the server and this client share no algorithm")]
+    NoCommonAlgorithm,
+    #[error("the key exchange failed")]
+    KeyExchange,
+    #[error("the server's signature did not verify")]
+    ServerSignature,
+    #[error("a packet did not decrypt or authenticate")]
+    Decryption,
     /// Any other failure of the session's protocol or state.
     #[error("the SSH session failed")]
     Protocol,
 }
+
+/// Why the transport to an SSH server was not established.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectCause {
+    /// The system refused or failed the connection; `code` is its error
+    /// number when it gave one.
+    #[error("{kind}")]
+    Io {
+        kind: std::io::ErrorKind,
+        code: Option<i32>,
+    },
+    #[error("the server did not complete the handshake and authentication in time")]
+    HandshakeTimedOut,
+    #[error("{0}")]
+    Session(SessionFault),
+    /// What the path to the server answered.
+    #[error("{0}")]
+    Beneath(Box<TunnelError>),
+}
+
+/// Why an SSH server did not accept this client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum AuthCause {
+    #[error("the server rejected the private key")]
+    KeyRejected,
+    #[error("{0}")]
+    Session(SessionFault),
+}
+
+/// What an SSH server declined when asked to run a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ExecRefusal {
+    #[error("the server refused a session channel: {0}")]
+    Channel(ChannelRefusal),
+    #[error("the server refused the exec request")]
+    Request,
+}
+
+/// What an SSH server declined when asked for a remote port forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ForwardRefusal {
+    #[error("the server denied the tcpip-forward request")]
+    Denied,
+    #[error("the server did not report the port it chose")]
+    NoPort,
+}
+
+/// How an SSH connection was lost under a command or a remote forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum LostCause {
+    #[error("{0}")]
+    Session(SessionFault),
+    #[error("{0}")]
+    Io(std::io::ErrorKind),
+    #[error("the server did not answer the shell probe in time")]
+    ShellProbeSilent,
+    #[error("the server did not open a channel in time")]
+    ChannelSilent,
+    #[error("the connection ended before the server answered the exec request")]
+    ExecUnanswered,
+    #[error("the server did not answer the exec request in time")]
+    ExecSilent,
+    #[error("the server did not answer the tcpip-forward request in time")]
+    ForwardSilent,
+    #[error("the command was abandoned")]
+    Abandoned,
+    #[error("the session is gone")]
+    SessionGone,
+    #[error("the connection ended while the command was running")]
+    DuringCommand,
+    #[error("the forward is gone")]
+    ForwardGone,
+    #[error("the connection ended while the forward was open")]
+    DuringForward,
+}
+
+/// A failure of the engine itself, not of any one destination.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EngineFault {
+    #[error("the tunnel has stopped")]
+    Stopped,
+    #[error("tunnel provider stopped")]
+    ProviderStopped,
+    #[error("the tunnel was retired while it was coming up")]
+    Retired,
+    #[error("a WireGuard tunnel needs a tokio runtime")]
+    NoRuntime,
+    #[error("SSH server has no verified host key")]
+    NoVerifiedHostKey,
+    #[error("{0}")]
+    Ssh(SessionFault),
+    /// A socket option could not be set.
+    #[error("{0}")]
+    Socket(std::io::ErrorKind),
+    #[error("the tunnel could not bind UDP port {port}")]
+    UdpBind { port: u16 },
+    #[error("the tunnel could not listen on port {port}")]
+    Listen { port: u16 },
+    #[error("the tunnel already listens on port {port}")]
+    ListenPortTaken { port: u16 },
+    #[error("the tunnel has no free port left to listen on")]
+    NoListenPort,
+    #[error("the tunnel already has a UDP socket on port {port}")]
+    UdpPortTaken { port: u16 },
+    #[error("the tunnel has no free UDP port left")]
+    NoUdpPort,
+    #[error("the tunnel {proxy} could not start its thread: {kind}")]
+    Thread {
+        proxy: String,
+        kind: std::io::ErrorKind,
+    },
+    #[error("could not start the tunnel runtime: {0}")]
+    Runtime(std::io::ErrorKind),
+    #[error("could not bind a loopback tunnel front: {0}")]
+    FrontBind(std::io::ErrorKind),
+    #[error("could not prepare the tunnel front: {0}")]
+    FrontPrepare(std::io::ErrorKind),
+    #[error("could not read the tunnel front address: {0}")]
+    FrontAddress(std::io::ErrorKind),
+    /// A failure of the embedding application's own transport, carried
+    /// whole for it to read back by type.
+    #[error("{0}")]
+    Host(HostFault),
+}
+
+/// An embedding application's own typed failure, carried through a
+/// [`TunnelError`] unread. Two are equal only when they are the same value.
+#[derive(Clone)]
+pub struct HostFault(Arc<dyn std::error::Error + Send + Sync>);
+
+impl HostFault {
+    pub fn new(fault: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(Arc::new(fault))
+    }
+    /// The fault as the application's own type, when it is one.
+    pub fn downcast_ref<T: std::error::Error + 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for HostFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::Display for HostFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl PartialEq for HostFault {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for HostFault {}
 
 /// Why a name did not resolve through a tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
@@ -149,6 +317,235 @@ pub enum NameFault {
     TooLong,
 }
 
+/// Which of a WireGuard tunnel's keys a fault is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum KeyRole {
+    #[error("private key")]
+    Private,
+    #[error("peer public key")]
+    Peer,
+    #[error("preshared key")]
+    Preshared,
+}
+
+/// What is wrong with a pasted WireGuard key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum KeyFault {
+    #[error("the key is empty")]
+    Empty,
+    #[error("the key is not valid base64")]
+    NotBase64,
+    #[error("the key decodes to {0} bytes, not 32")]
+    Length(usize),
+}
+
+/// What is wrong with a tunnel address written as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum AddressFault {
+    #[error("is not a tunnel address; expected something like `10.6.0.2/32`")]
+    NotAnAddress,
+    #[error("has an unreadable prefix length; expected something like `10.6.0.2/32`")]
+    PrefixUnreadable,
+    #[error("has a prefix length above /{max}")]
+    PrefixTooLong { max: u8 },
+}
+
+/// A setting that makes a tunnel unusable before anything is dialled.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigFault {
+    #[error("invalid internal SOCKS credential length")]
+    SocksCredentialLength,
+    #[error(
+        "`localhost` cannot be resolved through a WireGuard tunnel: it would name this \
+         machine, not the far side; use the far side's tunnel address instead"
+    )]
+    LocalhostThroughTunnel,
+    #[error(
+        "the tunnel has no DNS server configured, so names cannot be resolved on the far \
+         side; add the `DNS` line from the WireGuard configuration, or address the \
+         destination by IP"
+    )]
+    NoDns,
+    #[error(
+        "the tunnel beneath has an MTU of {link_mtu}, which leaves {available} bytes per \
+         packet once this tunnel's {overhead} bytes of headers are added; at least \
+         {needed} are needed. Raise the MTU of the tunnel beneath."
+    )]
+    CarrierMtu {
+        link_mtu: u16,
+        available: u16,
+        overhead: u16,
+        needed: u16,
+    },
+    #[error("`{text}` {fault}")]
+    Address { text: String, fault: AddressFault },
+    #[error("the tunnel has no endpoint host")]
+    NoEndpointHost,
+    #[error("the tunnel has no endpoint port")]
+    NoEndpointPort,
+    #[error(
+        "the tunnel has no interface address; add the `Address` line from the \
+         WireGuard configuration (for example `10.6.0.2/32`)"
+    )]
+    NoAddress,
+    #[error("the tunnel MTU must be between {min} and {max}; {mtu} is outside that range")]
+    Mtu { mtu: u16, min: u16, max: u16 },
+    #[error("the tunnel has no private key")]
+    NoPrivateKey,
+    #[error("the tunnel has no peer public key")]
+    NoPeerKey,
+    #[error(
+        "the peer public key is this tunnel's own public key; the `PublicKey` in the \
+         `[Peer]` section must be the *server's* key"
+    )]
+    PeerIsSelf,
+    /// A key that does not parse; `role` is known when three were checked.
+    #[error("{}{fault}; {}", role_prefix(*role), crate::WIREGUARD_KEY_MESSAGE)]
+    Key {
+        role: Option<KeyRole>,
+        fault: KeyFault,
+    },
+    #[error(
+        "SSH tunnels require an Ed25519 or ssh-mldsa44-ed25519 private key; password authentication is no longer supported"
+    )]
+    SshKeyMissing,
+    #[error("the private key is passphrase-protected; supply the passphrase")]
+    SshKeyPassphrase,
+    /// A key of a type this build does not accept; `algorithm` when the key
+    /// parsed far enough to name it.
+    #[error(
+        "{}{}",
+        crate::ED25519_ONLY_PRIVATE_KEY_MESSAGE,
+        algorithm_suffix(algorithm)
+    )]
+    SshKeyUnsupported { algorithm: Option<String> },
+    /// The key did not parse; `detail` is the parser's own words, shown
+    /// and never read.
+    #[error("the private key could not be read: {detail}")]
+    SshKeyUnreadable { detail: String },
+    #[error(
+        "the SSH server at {host}:{port} runs commands with PowerShell, which remote commands do not support; set its default shell to cmd.exe"
+    )]
+    PowerShell { host: String, port: u16 },
+    #[error("a remote command needs at least a program name")]
+    CommandEmpty,
+    #[error("a remote command argument cannot contain a NUL byte")]
+    CommandNul,
+    #[error("a remote program name cannot contain a double quote on a Windows server")]
+    ProgramQuote,
+    #[error(
+        "a remote command argument cannot contain a NUL byte or a line break on a Windows server"
+    )]
+    CommandLineBreak,
+    #[error("HTTP/3 proxy trust store is empty")]
+    Http3TrustEmpty,
+    #[error("HTTP/3 requires TLS 1.3")]
+    Http3Tls13,
+    #[error("could not configure HTTP/3 TLS")]
+    Http3TlsConfig,
+    #[error("invalid CONNECT request")]
+    Http3Request,
+    #[error("invalid HTTP/3 proxy credentials")]
+    Http3Credentials,
+    #[error("HTTP/3 request timeout must be within (0, 300] seconds")]
+    Http3Timeout,
+    #[error("invalid HTTP/3 tunnel host or port")]
+    Http3Endpoint,
+    #[error("invalid CONNECT authority")]
+    Http3Authority,
+}
+
+fn role_prefix(role: Option<KeyRole>) -> String {
+    role.map(|role| format!("{role}: ")).unwrap_or_default()
+}
+
+fn algorithm_suffix(algorithm: &Option<String>) -> String {
+    algorithm
+        .as_ref()
+        .map(|algorithm| format!(" (this key is {algorithm})"))
+        .unwrap_or_default()
+}
+
+/// Why a WireGuard tunnel did not come up.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WireGuardCause {
+    /// No handshake completed inside the budget. WireGuard answers nothing
+    /// it cannot authenticate, so a wrong key and an unreachable endpoint
+    /// look the same; `public_key` is this tunnel's own, for the operator
+    /// to compare with the server's peer list.
+    #[error(
+        "the peer did not complete a handshake within {seconds}s. WireGuard answers nothing \
+         it cannot authenticate, so this is what a wrong private key, a wrong peer \
+         public key, a wrong or missing preshared key and an unreachable endpoint all \
+         look like. Check that the server's `[Peer]` section lists this tunnel's \
+         public key ({public_key})."
+    )]
+    NoHandshake { seconds: u64, public_key: String },
+    /// A tunnel that was up stopped answering; it stays up and keeps trying.
+    #[error(
+        "the peer did not answer a new handshake within {seconds}s; the tunnel stays up \
+         and keeps trying"
+    )]
+    PeerSilent { seconds: u64 },
+    #[error("the tunnel was still coming up when this request ran out of time")]
+    StillComingUp,
+    #[error("the tunnel's network stack stopped before the handshake completed")]
+    StackStopped,
+    #[error("the endpoint name resolved to no addresses")]
+    EndpointNoAddress,
+    #[error("the endpoint is a name and no resolver was given for it")]
+    NoResolver,
+    #[error("the endpoint name did not resolve in time")]
+    EndpointResolveTimedOut,
+    /// The resolver given for the endpoint failed.
+    #[error("the endpoint name could not be resolved: {0}")]
+    EndpointUnresolved(std::io::ErrorKind),
+    /// The tunnel beneath could not resolve the endpoint's name.
+    #[error("the endpoint name could not be resolved through the tunnel beneath: {0}")]
+    EndpointUnresolvedBeneath(Box<TunnelError>),
+    /// The UDP socket to the endpoint could not be bound.
+    #[error("could not bind the tunnel's socket: {0}")]
+    Bind(std::io::ErrorKind),
+    /// The task that binds the socket ended before it answered.
+    #[error("the tunnel's runtime stopped while its socket was being bound")]
+    BindAbandoned,
+    /// The tunnel beneath this one could not give it a socket.
+    #[error("the tunnel beneath could not carry this one: {0}")]
+    Carrier(Box<TunnelError>),
+}
+
+/// Why an HTTP/3 proxy transport was not established.
+#[cfg(feature = "http3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum Http3Cause {
+    #[error("HTTP/3 dial deadline exceeded")]
+    Deadline,
+    #[error("proxy endpoint is a name and no resolver was given for it")]
+    NoResolver,
+    #[error("proxy endpoint DNS lookup failed")]
+    EndpointLookupFailed,
+    #[error("proxy endpoint has no addresses")]
+    EndpointNoAddress,
+    #[error("could not bind QUIC UDP socket")]
+    Bind,
+    #[error("could not create QUIC endpoint")]
+    Endpoint,
+    #[error("invalid QUIC endpoint configuration")]
+    EndpointConfiguration,
+    #[error("QUIC handshake failed")]
+    Handshake,
+    #[error("QUIC address attempt deadline exceeded")]
+    AttemptDeadline,
+    #[error("HTTP/3 initialization failed or timed out")]
+    Initialization,
+    #[error("provider stopped")]
+    Stopped,
+    #[error("HTTP/3 connection cannot open a new stream")]
+    NoStream,
+    #[error("invalid or interrupted CONNECT response")]
+    Response,
+}
+
 /// Every way a tunnel can refuse to carry traffic.
 ///
 /// The variants exist so the caller can write a *distinct* operator-facing
@@ -160,7 +557,7 @@ pub enum TunnelError {
     /// The stored configuration cannot be turned into a dialable tunnel
     /// (missing host, unusable private key, and so on).
     #[error("{0}")]
-    Configuration(String),
+    Configuration(ConfigFault),
 
     /// The server presented a host key that is not the pinned one. This is the
     /// one failure that must never be retried away.
@@ -177,20 +574,20 @@ pub enum TunnelError {
 
     /// The transport to the SSH server itself failed (TCP, version exchange,
     /// key exchange).
-    #[error("could not establish an SSH session to {host}:{port}: {detail}")]
+    #[error("could not establish an SSH session to {host}:{port}: {cause}")]
     Connect {
         host: String,
         port: u16,
-        detail: String,
+        cause: ConnectCause,
     },
 
     /// The server answered but refused the credentials.
-    #[error("SSH authentication failed for {username}@{host}:{port}: {detail}")]
+    #[error("SSH authentication failed for {username}@{host}:{port}: {cause}")]
     Auth {
         username: String,
         host: String,
         port: u16,
-        detail: String,
+        cause: AuthCause,
     },
 
     /// The session is up, but the far side would not open a channel to the
@@ -214,20 +611,20 @@ pub enum TunnelError {
     /// claim to know which of those it was. It names the endpoint and what was
     /// observed and leaves the diagnosis to the operator, in the same spirit
     /// as [`TunnelError::Connect`] for SSH.
-    #[error("could not establish a WireGuard tunnel to {host}:{port}: {detail}")]
+    #[error("could not establish a WireGuard tunnel to {host}:{port}: {cause}")]
     WireGuardConnect {
         host: String,
         port: u16,
-        detail: String,
+        cause: WireGuardCause,
     },
 
     /// The QUIC/HTTP/3 proxy transport could not be established.
     #[cfg(feature = "http3")]
-    #[error("could not establish HTTP/3 CONNECT to {host}:{port}: {detail}")]
+    #[error("could not establish HTTP/3 CONNECT to {host}:{port}: {cause}")]
     Http3Connect {
         host: String,
         port: u16,
-        detail: String,
+        cause: Http3Cause,
     },
 
     /// A TLS alert prevented authentication of the HTTP/3 proxy.
@@ -249,24 +646,24 @@ pub enum TunnelError {
 
     /// The engine itself could not start (no runtime, no loopback socket).
     #[error("tunnel engine unavailable: {0}")]
-    Engine(String),
+    Engine(EngineFault),
 
     /// The SSH server answered and declined to run a command: it refused
     /// the session channel or the `exec` request.
-    #[error("the SSH server at {host}:{port} refused to run the command: {detail}")]
+    #[error("the SSH server at {host}:{port} refused to run the command: {refusal}")]
     ExecRefused {
         host: String,
         port: u16,
-        detail: String,
+        refusal: ExecRefusal,
     },
 
     /// The SSH server answered and declined a remote port forward, which is
     /// what a server with `AllowTcpForwarding` set to `no` or `local` does.
-    #[error("the SSH server at {host}:{port} refused a remote port forward: {detail}")]
+    #[error("the SSH server at {host}:{port} refused a remote port forward: {refusal}")]
     ForwardRefused {
         host: String,
         port: u16,
-        detail: String,
+        refusal: ForwardRefusal,
     },
 
     /// A command's channel closed, by the server or by
@@ -277,11 +674,11 @@ pub enum TunnelError {
 
     /// The SSH connection ended, or stopped answering, while a command or a
     /// remote forward was being set up or was in use.
-    #[error("the SSH connection to {host}:{port} was lost: {detail}")]
+    #[error("the SSH connection to {host}:{port} was lost: {cause}")]
     ConnectionLost {
         host: String,
         port: u16,
-        detail: String,
+        cause: LostCause,
     },
 
     /// A remote command exited with a non-zero status.
@@ -332,6 +729,33 @@ impl From<russh::Error> for TunnelError {
     /// mismatch) are constructed directly and travel out of
     /// `client::connect` unchanged.
     fn from(error: russh::Error) -> Self {
-        TunnelError::Engine(error.to_string())
+        TunnelError::Engine(EngineFault::Ssh(SessionFault::from(&error)))
+    }
+}
+
+impl From<&russh::Error> for SessionFault {
+    /// The one place an SSH library error becomes a session fault.
+    fn from(error: &russh::Error) -> Self {
+        match error {
+            russh::Error::Disconnect
+            | russh::Error::HUP
+            | russh::Error::SendError
+            | russh::Error::RecvError => Self::Disconnected,
+            russh::Error::ConnectionTimeout
+            | russh::Error::KeepaliveTimeout
+            | russh::Error::InactivityTimeout
+            | russh::Error::Elapsed(_) => Self::TimedOut,
+            russh::Error::IO(error) => Self::Io(error.kind()),
+            russh::Error::Version => Self::Version,
+            russh::Error::NoCommonAlgo { .. } | russh::Error::UnknownAlgo => {
+                Self::NoCommonAlgorithm
+            }
+            russh::Error::KexInit
+            | russh::Error::Kex
+            | russh::Error::StrictKeyExchangeViolation { .. } => Self::KeyExchange,
+            russh::Error::WrongServerSig | russh::Error::Signature(_) => Self::ServerSignature,
+            russh::Error::PacketAuth | russh::Error::DecryptionError => Self::Decryption,
+            _ => Self::Protocol,
+        }
     }
 }

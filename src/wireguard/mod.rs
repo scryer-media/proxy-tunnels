@@ -198,11 +198,12 @@ pub fn carried_mtu(configured: u16, link_mtu: u16, endpoint: IpAddr) -> Result<u
     let overhead = ip_header + UDP_HEADER + WIREGUARD_DATA_OVERHEAD;
     let available = link_mtu.saturating_sub(overhead) & !15;
     if available < MIN_CARRIED_MTU {
-        return Err(TunnelError::Configuration(format!(
-            "the tunnel beneath has an MTU of {link_mtu}, which leaves {available} bytes per \
-             packet once this tunnel's {overhead} bytes of headers are added; at least \
-             {MIN_CARRIED_MTU} are needed. Raise the MTU of the tunnel beneath."
-        )));
+        return Err(TunnelError::Configuration(crate::ConfigFault::CarrierMtu {
+            link_mtu,
+            available,
+            overhead,
+            needed: MIN_CARRIED_MTU,
+        }));
     }
     Ok(configured.min(available))
 }
@@ -725,11 +726,9 @@ impl WireGuardTunnelProvider {
                 return Err(TunnelError::WireGuardConnect {
                     host: self.settings.spec.endpoint_host.clone(),
                     port: self.settings.spec.endpoint_port,
-                    detail: format!(
-                        "the peer did not answer a new handshake within {}s; the tunnel stays up \
-                         and keeps trying",
-                        self.settings.spec.request_timeout.as_secs().max(1)
-                    ),
+                    cause: crate::WireGuardCause::PeerSilent {
+                        seconds: self.settings.spec.request_timeout.as_secs().max(1),
+                    },
                 });
             }
         }
@@ -823,8 +822,7 @@ impl WireGuardTunnelProvider {
             Err(_) => Err(TunnelError::WireGuardConnect {
                 host: self.settings.spec.endpoint_host.clone(),
                 port: self.settings.spec.endpoint_port,
-                detail: "the tunnel was still coming up when this request ran out of time"
-                    .to_string(),
+                cause: crate::WireGuardCause::StillComingUp,
             }),
         }
     }
@@ -839,9 +837,8 @@ impl BringUp {
         slot: std::sync::Weak<std::sync::Mutex<Slot>>,
         deadline: tokio::time::Instant,
     ) -> Result<Arc<Self>, TunnelError> {
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-            TunnelError::Engine("a WireGuard tunnel needs a tokio runtime".to_string())
-        })?;
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| TunnelError::Engine(crate::EngineFault::NoRuntime))?;
         let outcome = Arc::new(tokio::sync::watch::Sender::new(None));
         let scope = builder.settings.bring_up_scope.clone();
         Ok(Arc::new_cyclic(|me| {
@@ -928,11 +925,11 @@ fn deliver(
 }
 
 fn provider_stopped() -> TunnelError {
-    TunnelError::Engine("tunnel provider stopped".into())
+    TunnelError::Engine(crate::EngineFault::ProviderStopped)
 }
 
 fn retired() -> TunnelError {
-    TunnelError::Engine("the tunnel was retired while it was coming up".into())
+    TunnelError::Engine(crate::EngineFault::Retired)
 }
 
 impl TunnelBuilder {
@@ -970,7 +967,7 @@ impl TunnelBuilder {
         Err(last.unwrap_or_else(|| TunnelError::WireGuardConnect {
             host: self.settings.spec.endpoint_host.clone(),
             port: self.settings.spec.endpoint_port,
-            detail: "the endpoint name resolved to no addresses".to_string(),
+            cause: crate::WireGuardCause::EndpointNoAddress,
         }))
     }
 
@@ -980,9 +977,8 @@ impl TunnelBuilder {
         endpoint: SocketAddr,
         deadline: tokio::time::Instant,
     ) -> Result<WgTunnel, TunnelError> {
-        let caller = tokio::runtime::Handle::try_current().map_err(|_| {
-            TunnelError::Engine("a WireGuard tunnel needs a tokio runtime".to_string())
-        })?;
+        let caller = tokio::runtime::Handle::try_current()
+            .map_err(|_| TunnelError::Engine(crate::EngineFault::NoRuntime))?;
         // A tuned tunnel's device and pump run on a thread of their own.
         let worker = if self.settings.download_tuning {
             Some(worker::TunnelWorker::start(
@@ -1006,7 +1002,7 @@ impl TunnelBuilder {
                 let carrier = transport
                     .bind(endpoint)
                     .await
-                    .map_err(|error| self.carrier_failure(error.to_string()))?;
+                    .map_err(|error| self.carrier_failure(error))?;
                 let mtu = match carrier.link_mtu() {
                     Some(link) => carried_mtu(self.settings.spec.mtu, link, endpoint.ip())?,
                     None => self.settings.spec.mtu,
@@ -1055,19 +1051,19 @@ impl TunnelBuilder {
             None => factory
                 .bind(&params)
                 .await
-                .map_err(|error| error.to_string()),
+                .map_err(|error| bind_cause(&error)),
             Some(_) => match runtime
                 .spawn(async move { factory.bind(&params).await })
                 .await
             {
-                Ok(bound) => bound.map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
+                Ok(bound) => bound.map_err(|error| bind_cause(&error)),
+                Err(_) => Err(crate::WireGuardCause::BindAbandoned),
             },
         };
-        let (send, recv) = bound.map_err(|detail| TunnelError::WireGuardConnect {
+        let (send, recv) = bound.map_err(|cause| TunnelError::WireGuardConnect {
             host: self.settings.spec.endpoint_host.clone(),
             port: self.settings.spec.endpoint_port,
-            detail,
+            cause,
         })?;
 
         // The engine starts by sending the probe, which makes it initiate:
@@ -1141,11 +1137,11 @@ impl TunnelBuilder {
     }
 
     /// The tunnel beneath this one could not give it a socket.
-    fn carrier_failure(&self, detail: String) -> TunnelError {
+    fn carrier_failure(&self, error: TunnelError) -> TunnelError {
         TunnelError::WireGuardConnect {
             host: self.settings.spec.endpoint_host.clone(),
             port: self.settings.spec.endpoint_port,
-            detail: format!("the tunnel beneath could not carry this one: {detail}"),
+            cause: crate::WireGuardCause::Carrier(Box::new(error)),
         }
     }
 
@@ -1197,21 +1193,15 @@ impl TunnelBuilder {
             Ok(None) => Err(TunnelError::WireGuardConnect {
                 host: self.settings.spec.endpoint_host.clone(),
                 port: self.settings.spec.endpoint_port,
-                detail: "the tunnel's network stack stopped before the handshake completed"
-                    .to_string(),
+                cause: crate::WireGuardCause::StackStopped,
             }),
             Err(_) => Err(TunnelError::WireGuardConnect {
                 host: self.settings.spec.endpoint_host.clone(),
                 port: self.settings.spec.endpoint_port,
-                detail: format!(
-                    "the peer did not complete a handshake within {}s. WireGuard answers nothing \
-                     it cannot authenticate, so this is what a wrong private key, a wrong peer \
-                     public key, a wrong or missing preshared key and an unreachable endpoint all \
-                     look like. Check that the server's `[Peer]` section lists this tunnel's \
-                     public key ({}).",
-                    self.settings.spec.request_timeout.as_secs().max(1),
-                    self.settings.spec.public_key()
-                ),
+                cause: crate::WireGuardCause::NoHandshake {
+                    seconds: self.settings.spec.request_timeout.as_secs().max(1),
+                    public_key: self.settings.spec.public_key().to_string(),
+                },
             }),
         }
     }
@@ -1247,7 +1237,7 @@ impl TunnelBuilder {
                 Err(TunnelError::WireGuardConnect {
                     host: host.clone(),
                     port,
-                    detail: "the endpoint name resolved to no addresses".to_string(),
+                    cause: crate::WireGuardCause::EndpointNoAddress,
                 })
             } else {
                 Ok(endpoints)
@@ -1256,23 +1246,22 @@ impl TunnelBuilder {
         if let Some(transport) = &self.settings.datagram {
             // Asked of the carrier, which may have to come up first and
             // bounds that and the lookup by its own timeouts.
-            let addresses = transport.resolve(&host).await.map_err(|error| {
-                let detail = format!(
-                    "the endpoint name could not be resolved through the tunnel beneath: {error}"
-                );
-                TunnelError::WireGuardConnect {
-                    host: host.clone(),
-                    port,
-                    detail,
-                }
-            })?;
+            let addresses =
+                transport
+                    .resolve(&host)
+                    .await
+                    .map_err(|error| TunnelError::WireGuardConnect {
+                        host: host.clone(),
+                        port,
+                        cause: crate::WireGuardCause::EndpointUnresolvedBeneath(Box::new(error)),
+                    })?;
             return endpoints(addresses);
         }
         let Some(resolver) = &self.settings.endpoint_resolver else {
             return Err(TunnelError::WireGuardConnect {
                 host: host.clone(),
                 port,
-                detail: "the endpoint is a name and no resolver was given for it".to_string(),
+                cause: crate::WireGuardCause::NoResolver,
             });
         };
         let resolved = tokio::time::timeout_at(deadline, resolver.resolve(&host))
@@ -1280,13 +1269,13 @@ impl TunnelBuilder {
             .map_err(|_| TunnelError::WireGuardConnect {
                 host: host.clone(),
                 port,
-                detail: "the endpoint name did not resolve in time".to_string(),
+                cause: crate::WireGuardCause::EndpointResolveTimedOut,
             })?;
 
         let addresses = resolved.map_err(|error| TunnelError::WireGuardConnect {
             host: host.clone(),
             port,
-            detail: format!("the endpoint name could not be resolved: {error}"),
+            cause: crate::WireGuardCause::EndpointUnresolved(error.kind()),
         })?;
 
         endpoints(addresses)
@@ -1733,5 +1722,17 @@ mod probe_tests {
     fn the_probe_uses_only_the_tunnels_own_address() {
         let probe = handshake_probe(&spec_with("10.63.0.2/32"));
         assert_eq!(probe.source(), probe.destination());
+    }
+}
+
+// Why the tunnel's socket could not be bound: the failure of a carrier
+// beneath, when the error carries one, else the system's kind.
+fn bind_cause(error: &std::io::Error) -> crate::WireGuardCause {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<TunnelError>())
+    {
+        Some(carrier) => crate::WireGuardCause::Carrier(Box::new(carrier.clone())),
+        None => crate::WireGuardCause::Bind(error.kind()),
     }
 }

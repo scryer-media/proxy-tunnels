@@ -534,10 +534,7 @@ async fn a_tunnel_with_no_resolver_says_so_instead_of_asking_this_machine() {
         .await
         .err()
         .expect("a name without a resolver must not dial");
-    let TunnelError::Configuration(message) = &error else {
-        panic!("expected a configuration error, got {error}");
-    };
-    assert!(message.contains("no DNS server configured"), "{message}");
+    assert_eq!(error, TunnelError::Configuration(crate::ConfigFault::NoDns));
     assert!(peer.dns_queries().is_empty());
 }
 
@@ -555,10 +552,11 @@ async fn localhost_is_refused_rather_than_pointed_at_this_machine() {
             .await
             .err()
             .expect("localhost must never resolve locally");
-        let TunnelError::Configuration(message) = &error else {
-            panic!("expected a configuration error for {name}, got {error}");
-        };
-        assert!(message.contains("name this machine"), "{message}");
+        assert_eq!(
+            error,
+            TunnelError::Configuration(crate::ConfigFault::LocalhostThroughTunnel),
+            "{name}"
+        );
     }
 }
 
@@ -994,10 +992,10 @@ async fn a_misconfigured_spec_fails_before_any_socket_is_opened() {
         .await
         .err()
         .expect("a spec with no interface address must not dial");
-    let TunnelError::Configuration(message) = &error else {
-        panic!("expected a configuration error, got {error}");
-    };
-    assert!(message.contains("interface address"), "{message}");
+    assert_eq!(
+        error,
+        TunnelError::Configuration(crate::ConfigFault::NoAddress)
+    );
 }
 
 #[tokio::test]
@@ -2320,7 +2318,7 @@ impl crate::endpoint::DatagramTransport for ScriptedCarrier {
     ) -> Result<Arc<dyn crate::endpoint::DatagramSocket>, TunnelError> {
         let udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
-            .map_err(|error| TunnelError::Engine(error.to_string()))?;
+            .map_err(|error| TunnelError::Engine(crate::EngineFault::Socket(error.kind())))?;
         let socket = Arc::new(ScriptedSocket {
             udp,
             script: Mutex::default(),
@@ -2540,8 +2538,13 @@ async fn callers_share_one_bring_up_and_its_failure_and_the_next_starts_another(
             .expect("caller")
             .expect_err("a silent peer does not come up");
         assert!(
-            matches!(&error, TunnelError::WireGuardConnect { detail, .. }
-                if detail.contains("did not complete a handshake")),
+            matches!(
+                &error,
+                TunnelError::WireGuardConnect {
+                    cause: crate::WireGuardCause::NoHandshake { .. },
+                    ..
+                }
+            ),
             "every caller gets the bring-up's own failure: {error}"
         );
     }
@@ -2668,8 +2671,13 @@ async fn a_caller_with_a_shorter_deadline_fails_at_it_and_the_bring_up_goes_on()
     };
     assert_eq!(tokio::time::Instant::now(), short);
     assert!(
-        matches!(&error, TunnelError::WireGuardConnect { detail, .. }
-            if detail.contains("still coming up")),
+        matches!(
+            &error,
+            TunnelError::WireGuardConnect {
+                cause: crate::WireGuardCause::StillComingUp,
+                ..
+            }
+        ),
         "{error}"
     );
 
