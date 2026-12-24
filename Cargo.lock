@@ -877,7 +877,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "pageant"
 version = "0.2.5"
-source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.5#cdd61566081653aeb0fa8861cf6f6c088e8d89b7"
+source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.6#c7d99c4253231005905715411f26b89b89a42e0a"
 dependencies = [
  "base16ct",
  "byteorder",
@@ -1181,8 +1181,8 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.66.0+scryer.5"
-source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.5#cdd61566081653aeb0fa8861cf6f6c088e8d89b7"
+version = "0.66.0+scryer.6"
+source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.6#c7d99c4253231005905715411f26b89b89a42e0a"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -1210,7 +1210,7 @@ dependencies = [
 [[package]]
 name = "russh-cryptovec"
 version = "0.62.0"
-source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.5#cdd61566081653aeb0fa8861cf6f6c088e8d89b7"
+source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.6#c7d99c4253231005905715411f26b89b89a42e0a"
 dependencies = [
  "log",
  "nix",
@@ -1221,7 +1221,7 @@ dependencies = [
 [[package]]
 name = "russh-ssh-key"
 version = "0.7.0-rc.12"
-source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.5#cdd61566081653aeb0fa8861cf6f6c088e8d89b7"
+source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.6#c7d99c4253231005905715411f26b89b89a42e0a"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1238,7 +1238,7 @@ dependencies = [
 [[package]]
 name = "russh-util"
 version = "0.52.0"
-source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.5#cdd61566081653aeb0fa8861cf6f6c088e8d89b7"
+source = "git+https://github.com/scryer-media/russh.git?tag=v0.66.0-scryer.6#c7d99c4253231005905715411f26b89b89a42e0a"
 dependencies = [
  "tokio",
  "wasm-bindgen",
