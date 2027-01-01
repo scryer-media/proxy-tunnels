@@ -1,6 +1,7 @@
 //! Isolated byte-verified download harness for a separately started HTTP/3 proxy.
 //! See docs/http3.md. This only targets loopback fixture endpoints.
 use std::{
+    io,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,11 +11,38 @@ use proxy_tunnels::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     task::JoinSet,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Connections the origin serves at a time: twice what one run may open.
+const MAX_ORIGIN_CONNECTIONS: usize = 256;
+/// Time a connection has to send its request, as long as a dial may take.
+const ORIGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest payload one connection may ask for: the largest MIB_PER_CONNECTION.
+const MAX_ORIGIN_PAYLOAD: u64 = 1024 * 1024 * 1024;
+
+/// Reads one request, a size and a seed, and answers with that payload.
+async fn serve_origin(mut socket: TcpStream) -> io::Result<()> {
+    let (size, seed) = tokio::time::timeout(ORIGIN_REQUEST_TIMEOUT, async {
+        Ok::<_, io::Error>((socket.read_u64().await?, socket.read_u8().await?))
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)??;
+    if size > MAX_ORIGIN_PAYLOAD {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let payload: Vec<_> = (0..65536).map(|i| (i as u8).wrapping_add(seed)).collect();
+    let mut remaining = size;
+    while remaining > 0 {
+        let count = remaining.min(payload.len() as u64) as usize;
+        socket.write_all(&payload[..count]).await?;
+        remaining -= count as u64;
+    }
+    socket.shutdown().await
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -49,23 +77,24 @@ async fn main() -> Result<(), Error> {
         let mut jobs = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (mut socket, _) = accepted?;
-                    jobs.spawn(async move {
-                        let size = socket.read_u64().await?;
-                        let seed = socket.read_u8().await?;
-                        if size > 1024 * 1024 * 1024 { return Err(std::io::Error::other("invalid fixture request")); }
-                        let payload: Vec<_> = (0..65536).map(|i| (i as u8).wrapping_add(seed)).collect();
-                        let mut remaining = size;
-                        while remaining > 0 {
-                            let count = remaining.min(payload.len() as u64) as usize;
-                            socket.write_all(&payload[..count]).await?;
-                            remaining -= count as u64;
-                        }
-                        socket.shutdown().await
-                    });
+                accepted = listener.accept(), if jobs.len() < MAX_ORIGIN_CONNECTIONS => {
+                    match accepted {
+                        Ok((socket, _)) => { jobs.spawn(serve_origin(socket)); }
+                        // The client left before it was accepted; the listener is fine.
+                        Err(error) if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                        ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
-                Some(result) = jobs.join_next(), if !jobs.is_empty() => { result??; }
+                // A failed connection is its own: the client side of the run reports
+                // the payload it is missing, and the origin keeps accepting.
+                Some(result) = jobs.join_next() => match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("origin connection failed: {error}"),
+                    Err(error) => eprintln!("origin task failed: {error}"),
+                },
             }
         }
         #[allow(unreachable_code)]

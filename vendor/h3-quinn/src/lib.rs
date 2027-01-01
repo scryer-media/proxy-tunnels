@@ -343,8 +343,12 @@ where
 ///
 /// Implements a [`quic::RecvStream`] backed by a [`quinn::RecvStream`].
 pub struct RecvStream {
+    id: quinn::StreamId,
+    // `None` while `read_chunk_fut` owns the stream
     stream: Option<quinn::RecvStream>,
     read_chunk_fut: ReadChunkFuture,
+    // Code of a `stop_sending` made while `read_chunk_fut` owned the stream
+    pending_stop: Option<VarInt>,
 }
 
 type ReadChunkFuture = ReusableBoxFuture<
@@ -358,9 +362,11 @@ type ReadChunkFuture = ReusableBoxFuture<
 impl RecvStream {
     fn new(stream: quinn::RecvStream) -> Self {
         Self {
+            id: stream.id(),
             stream: Some(stream),
             // Should only allocate once the first time it's used
             read_chunk_fut: ReusableBoxFuture::new(async { unreachable!() }),
+            pending_stop: None,
         }
     }
 }
@@ -380,7 +386,10 @@ impl quic::RecvStream for RecvStream {
             })
         };
 
-        let (stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
+        let (mut stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
+        if let Some(error_code) = self.pending_stop.take() {
+            stream.stop(error_code).ok();
+        }
         self.stream = Some(stream);
         Poll::Ready(Ok(chunk
             .map_err(|e| convert_read_error_to_stream_error(e))?
@@ -389,16 +398,20 @@ impl quic::RecvStream for RecvStream {
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn stop_sending(&mut self, error_code: u64) {
-        self.stream
-            .as_mut()
-            .unwrap()
-            .stop(VarInt::from_u64(error_code).expect("invalid error_code"))
-            .ok();
+        let error_code = VarInt::from_u64(error_code).unwrap_or(VarInt::MAX);
+        match &mut self.stream {
+            Some(stream) => {
+                stream.stop(error_code).ok();
+            }
+            // Applied when the read gives the stream back. If it never does, dropping
+            // the read drops the stream, which stops it too.
+            None => self.pending_stop = Some(error_code),
+        }
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn recv_id(&self) -> StreamId {
-        let num: u64 = self.stream.as_ref().unwrap().id().into();
+        let num: u64 = self.id.into();
 
         num.try_into().expect("invalid stream id")
     }

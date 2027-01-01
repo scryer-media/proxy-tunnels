@@ -61,6 +61,17 @@ impl InternalConnectionError {
                 code: Code::H3_FRAME_ERROR,
                 message: "frame payload that contains additional bytes after the identified fields or a frame payload that terminates before the end of the identified fields".to_string(),
             },
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
+            //# H3_EXCESSIVE_LOAD (0x0107):  The endpoint detected that its peer is
+            //# exhibiting a behavior that might be generating excessive load.
+            FrameProtocolError::PayloadTooLarge { ty, len } => InternalConnectionError {
+                code: Code::H3_EXCESSIVE_LOAD,
+                message: format!("payload of {} bytes is too large for frame 0x{:x}", len, ty),
+            },
+            FrameProtocolError::UnreadPayload => InternalConnectionError {
+                code: Code::H3_FRAME_UNEXPECTED,
+                message: "next frame requested before the payload was read".to_string(),
+            },
             }
     }
 }

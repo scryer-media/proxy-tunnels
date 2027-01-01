@@ -34,8 +34,7 @@ impl Drop for PendingRequest {
     fn drop(&mut self) {
         if let Some(request) = &mut self.0 {
             // Dropping the receive half stops it in Quinn, including when its
-            // read future owns the stream. h3-quinn's explicit stop can panic
-            // in that state; reset the send half and let ownership stop reads.
+            // read future owns the stream, so only the send half needs a reset.
             request.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
         }
     }
@@ -494,5 +493,7 @@ impl Drop for Http3TunnelProvider {
     }
 }
 
+#[cfg(test)]
+mod peer_tests;
 #[cfg(test)]
 mod tests;

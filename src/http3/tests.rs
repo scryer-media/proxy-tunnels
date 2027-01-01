@@ -11,6 +11,13 @@ const CA: &[u8] = include_bytes!("../../tests/fixtures/http3/ca.der");
 const CERT: &[u8] = include_bytes!("../../tests/fixtures/http3/server.der");
 const KEY: &[u8] = include_bytes!("../../tests/fixtures/http3/server-key.der");
 
+/// Connections one fixture serves at a time. A test opens up to five.
+const MAX_FIXTURE_CONNECTIONS: usize = 16;
+/// Requests one fixture connection serves at a time: what a provider may open.
+const MAX_FIXTURE_REQUESTS: usize = MAX_STREAMS;
+/// Destinations one fixture records. A test reads back up to twenty.
+const MAX_RECORDED_AUTHORITIES: usize = 256;
+
 #[derive(Clone, Copy)]
 enum Mode {
     Echo,
@@ -28,14 +35,17 @@ enum Mode {
 struct Fixture {
     endpoint: quinn::Endpoint,
     task: JoinHandle<()>,
+    /// Destinations asked for with the right credentials.
     authorities: Arc<Mutex<Vec<String>>>,
+    /// Requests refused for their credentials.
+    rejected: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
-    /// Signalled each time `authorities` or `cancelled` changes.
+    /// Signalled each time `authorities`, `rejected` or `cancelled` changes.
     changed: Arc<tokio::sync::Notify>,
 }
 
-fn roots() -> rustls::RootCertStore {
+pub(super) fn roots() -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls::pki_types::CertificateDer::from(CA.to_vec()))
@@ -43,44 +53,67 @@ fn roots() -> rustls::RootCertStore {
     roots
 }
 
+/// A QUIC server on loopback with the fixture certificate.
+pub(super) fn server_endpoint() -> quinn::Endpoint {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(CERT.to_vec())],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(KEY.to_vec().into()),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams((MAX_FIXTURE_REQUESTS as u32).into());
+    // Nothing here reads datagrams, so none may be queued.
+    transport.datagram_receive_buffer_size(None);
+    config.transport_config(Arc::new(transport));
+    config.max_incoming(MAX_FIXTURE_CONNECTIONS);
+    quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap()
+}
+
 impl Fixture {
     async fn start(mode: Mode) -> Self {
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(CERT.to_vec())],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(KEY.to_vec().into()),
-        )
-        .unwrap();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
-        ));
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_concurrent_bidi_streams(128u32.into());
-        config.transport_config(Arc::new(transport));
-        let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = server_endpoint();
         let server = endpoint.clone();
         let authorities = Arc::new(Mutex::new(Vec::new()));
+        let rejected = Arc::new(AtomicUsize::new(0));
         let connections = Arc::new(AtomicUsize::new(0));
         let cancelled = Arc::new(AtomicUsize::new(0));
         let changed = Arc::new(tokio::sync::Notify::new());
         let recorded = authorities.clone();
+        let rejections = rejected.clone();
         let count = connections.clone();
         let cancellations = cancelled.clone();
         let signal = changed.clone();
         let task = tokio::spawn(async move {
+            let admitted = Arc::new(Semaphore::new(MAX_FIXTURE_CONNECTIONS));
             let mut tasks = JoinSet::new();
-            while let Some(incoming) = server.accept().await {
+            loop {
+                let incoming = tokio::select! {
+                    incoming = server.accept() => incoming,
+                    Some(_) = tasks.join_next() => continue,
+                };
+                let Some(incoming) = incoming else { break };
+                // Held from before the handshake until the connection is done.
+                let Ok(permit) = admitted.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
                 let recorded = recorded.clone();
+                let rejections = rejections.clone();
                 let count = count.clone();
                 let cancellations = cancellations.clone();
                 let signal = signal.clone();
                 tasks.spawn(async move {
+                    let _permit = permit;
                     let Ok(connection) = incoming.await else {
                         return;
                     };
@@ -92,11 +125,17 @@ impl Fixture {
                         return;
                     };
                     let mut streams = JoinSet::new();
-                    while let Ok(Some(resolver)) = h3.accept().await {
+                    loop {
+                        let accepted = tokio::select! {
+                            accepted = h3.accept(), if streams.len() < MAX_FIXTURE_REQUESTS => accepted,
+                            Some(_) = streams.join_next() => continue,
+                        };
+                        let Ok(Some(resolver)) = accepted else { break };
                         if matches!(mode, Mode::Goaway) {
                             h3.shutdown(1).await.unwrap();
                         }
                         let recorded = recorded.clone();
+                        let rejections = rejections.clone();
                         let cancellations = cancellations.clone();
                         let signal = signal.clone();
                         streams.spawn(async move {
@@ -104,11 +143,6 @@ impl Fixture {
                             assert_eq!(request.method(), http::Method::CONNECT);
                             assert!(request.uri().scheme().is_none());
                             assert!(request.uri().path_and_query().is_none());
-                            recorded
-                                .lock()
-                                .unwrap()
-                                .push(request.uri().authority().unwrap().to_string());
-                            signal.notify_waiters();
                             let expected =
                                 Http3ProxyCredentials::new("fixture".into(), "fixture-only".into())
                                     .unwrap()
@@ -116,6 +150,8 @@ impl Fixture {
                             if request.headers().get(http::header::PROXY_AUTHORIZATION)
                                 != Some(&expected)
                             {
+                                rejections.fetch_add(1, Ordering::SeqCst);
+                                signal.notify_waiters();
                                 stream
                                     .send_response(
                                         http::Response::builder().status(407).body(()).unwrap(),
@@ -124,6 +160,13 @@ impl Fixture {
                                 stream.finish().await?;
                                 return Ok::<_, h3::error::StreamError>(());
                             }
+                            {
+                                let mut recorded = recorded.lock().unwrap();
+                                if recorded.len() < MAX_RECORDED_AUTHORITIES {
+                                    recorded.push(request.uri().authority().unwrap().to_string());
+                                }
+                            }
+                            signal.notify_waiters();
                             if matches!(mode, Mode::Informational(_)) {
                                 for status in [100, 103] {
                                     stream
@@ -200,6 +243,7 @@ impl Fixture {
             endpoint,
             task,
             authorities,
+            rejected,
             connections,
             cancelled,
             changed,
@@ -406,7 +450,8 @@ async fn authentication_and_http_errors_do_not_retry_or_follow_redirects() {
         provider.dial("destination.invalid", 563).await,
         Err(TunnelError::Http3ProxyStatus { status: 407 })
     ));
-    assert_eq!(fixture.authorities.lock().unwrap().len(), 1);
+    assert_eq!(fixture.rejected.load(Ordering::SeqCst), 1);
+    assert!(fixture.authorities.lock().unwrap().is_empty());
     provider.shutdown().await;
     for status in [101, 302, 403, 502] {
         let fixture = Fixture::start(Mode::Refuse(status)).await;
