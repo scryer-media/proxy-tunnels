@@ -352,7 +352,7 @@ impl Socks5Front {
 
     fn report_failure(&self, error: &TunnelError) {
         self.observer
-            .tunnel_dial_failed(&self.proxy_config_id, &error.to_string());
+            .tunnel_dial_failed(&self.proxy_config_id, error);
     }
 
     async fn pump<S>(
@@ -694,7 +694,7 @@ mod tests {
     }
 
     struct RecordingObserver {
-        failures: Mutex<Vec<String>>,
+        failures: Mutex<Vec<(String, TunnelError)>>,
         successes: Mutex<Vec<String>>,
     }
 
@@ -708,11 +708,11 @@ mod tests {
     }
 
     impl TunnelObserver for RecordingObserver {
-        fn tunnel_dial_failed(&self, proxy_config_id: &str, message: &str) {
+        fn tunnel_dial_failed(&self, proxy_config_id: &str, error: &TunnelError) {
             self.failures
                 .lock()
                 .expect("failures")
-                .push(format!("{proxy_config_id}: {message}"));
+                .push((proxy_config_id.to_string(), error.clone()));
         }
         fn tunnel_dial_succeeded(&self, proxy_config_id: &str) {
             self.successes
@@ -943,10 +943,20 @@ mod tests {
 
         assert_eq!(read_reply(&mut stream).await[1], REPLY_CONNECTION_REFUSED);
         let failures = observer.failures.lock().expect("failures").clone();
-        assert_eq!(failures.len(), 1, "{failures:?}");
+        let [(proxy, error)] = &failures[..] else {
+            panic!("one failure: {failures:?}");
+        };
+        assert_eq!(proxy, "proxy-front");
         assert!(
-            failures[0].starts_with("proxy-front: tunnel could not reach indexer.internal:443"),
-            "{failures:?}"
+            matches!(
+                error,
+                TunnelError::Dial {
+                    host,
+                    port: 443,
+                    cause: DialCause::ChannelRefused(ChannelRefusal::ConnectFailed),
+                } if host == "indexer.internal"
+            ),
+            "{error:?}"
         );
     }
 

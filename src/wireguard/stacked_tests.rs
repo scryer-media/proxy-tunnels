@@ -31,7 +31,7 @@ struct Outcomes {
 }
 
 impl TunnelObserver for Outcomes {
-    fn tunnel_dial_failed(&self, _proxy_config_id: &str, _message: &str) {}
+    fn tunnel_dial_failed(&self, _proxy_config_id: &str, _error: &TunnelError) {}
     fn tunnel_dial_succeeded(&self, proxy_config_id: &str) {
         self.successes
             .lock()
@@ -312,9 +312,16 @@ async fn stopping_the_outer_tunnel_ends_inner_streams_and_fails_inner_dials() {
         Ok(_) => panic!("a dial through a stopped carrier must fail"),
         Err(error) => error,
     };
-    let message = error.to_string();
-    assert!(message.contains("tunnel beneath"), "{message}");
-    assert!(message.contains("stopped"), "{message}");
+    assert!(
+        matches!(
+            &error,
+            TunnelError::WireGuardConnect {
+                cause: crate::WireGuardCause::EndpointUnresolvedBeneath(beneath),
+                ..
+            } if **beneath == TunnelError::Engine(crate::EngineFault::ProviderStopped)
+        ),
+        "{error}"
+    );
 
     inner.shutdown().await;
 }
@@ -405,7 +412,8 @@ impl crate::endpoint::DatagramTransport for SlowCarrier {
 #[tokio::test(start_paused = true)]
 async fn bringing_the_carrier_up_is_not_charged_to_the_carried_tunnels_timeout() {
     let peer = WireGuardTestPeer::start().await;
-    let spec = peer.client_spec("carried");
+    let mut spec = peer.client_spec("carried");
+    spec.request_timeout = std::time::Duration::from_secs(10);
     let carrier = Arc::new(SlowCarrier(spec.request_timeout * 3));
     let carried = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
         .with_datagram_transport(carrier);

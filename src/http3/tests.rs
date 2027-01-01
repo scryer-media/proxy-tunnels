@@ -4,8 +4,13 @@ use std::sync::atomic::AtomicUsize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinSet,
-    time::timeout,
 };
+
+use super::{
+    peer_tests::poll_once,
+    stream::{TunnelStreamFault, WRITE_CHUNK},
+};
+use crate::test_support::ClockHold;
 
 const CA: &[u8] = include_bytes!("../../tests/fixtures/http3/ca.der");
 const CERT: &[u8] = include_bytes!("../../tests/fixtures/http3/server.der");
@@ -17,6 +22,11 @@ const MAX_FIXTURE_CONNECTIONS: usize = 16;
 const MAX_FIXTURE_REQUESTS: usize = MAX_STREAMS;
 /// Destinations one fixture records. A test reads back up to twenty.
 const MAX_RECORDED_AUTHORITIES: usize = 256;
+
+/// Bytes one stream takes from a client before the fixture reads any.
+const FIXTURE_STREAM_WINDOW: usize = 1024 * 1024;
+/// The dial budget where none is under test: the longest a spec may ask for.
+pub(super) const LONGEST_DEADLINE: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -72,6 +82,7 @@ pub(super) fn server_endpoint() -> quinn::Endpoint {
     ));
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams((MAX_FIXTURE_REQUESTS as u32).into());
+    transport.stream_receive_window((FIXTURE_STREAM_WINDOW as u32).into());
     // Nothing here reads datagrams, so none may be queued.
     transport.datagram_receive_buffer_size(None);
     config.transport_config(Arc::new(transport));
@@ -273,7 +284,7 @@ impl Fixture {
             credentials: Some(
                 Http3ProxyCredentials::new("fixture".into(), "fixture-only".into()).unwrap(),
             ),
-            request_timeout: Duration::from_secs(3),
+            request_timeout: LONGEST_DEADLINE,
         }
     }
 
@@ -287,6 +298,34 @@ impl Drop for Fixture {
         self.endpoint.close(0u32.into(), b"fixture stopped");
         self.task.abort();
     }
+}
+
+/// The fault an I/O error from a tunnel stream carries.
+fn stream_fault(error: &std::io::Error) -> Option<TunnelStreamFault> {
+    error.get_ref()?.downcast_ref().copied()
+}
+
+/// Dials a fixture that never gives a final response, and lets only the dial's
+/// deadline end it. The handshake comes first, on a budget of its own, and the
+/// clock stands still from then until the request is at the proxy.
+async fn dial_past_its_deadline(
+    fixture: &Fixture,
+    provider: &Http3TunnelProvider,
+) -> Result<Box<dyn TunnelStream>, TunnelError> {
+    provider
+        .session(tokio::time::Instant::now() + LONGEST_DEADLINE)
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let hold = ClockHold::new();
+    let (result, ()) = tokio::join!(provider.dial("pending.invalid", 563), async {
+        fixture
+            .wait_until(|| !fixture.authorities.lock().unwrap().is_empty())
+            .await;
+        drop(hold);
+    });
+    tokio::time::resume();
+    result
 }
 
 async fn echo(provider: &Http3TunnelProvider, host: &str) {
@@ -339,7 +378,7 @@ async fn informational_responses_do_not_extend_the_dial_deadline() {
     let mut spec = fixture.spec();
     spec.request_timeout = Duration::from_millis(300);
     let provider = Http3TunnelProvider::with_root_certificates(spec, roots()).unwrap();
-    let result = provider.dial("pending.invalid", 563).await;
+    let result = dial_past_its_deadline(&fixture, &provider).await;
     assert!(matches!(result, Err(TunnelError::Http3Connect { cause, .. }) if is_deadline(cause)));
     fixture
         .wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1)
@@ -348,36 +387,56 @@ async fn informational_responses_do_not_extend_the_dial_deadline() {
     provider.shutdown().await;
 }
 
+/// Binds loopback sockets, and stops the clock from the bind for `hold_from`
+/// on, so no deadline overtakes that address's handshake.
+struct HoldingUdpFactory {
+    hold_from: SocketAddr,
+    hold: Mutex<Option<ClockHold>>,
+}
+
+impl crate::endpoint::UdpSocketFactory for HoldingUdpFactory {
+    fn bind(&self, peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+        if peer == self.hold_from {
+            *self.hold.lock().unwrap() = Some(ClockHold::new());
+        }
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    }
+}
+
+/// The paused clock runs while the first address says nothing, so only its
+/// share of the deadline ends that attempt.
 #[tokio::test]
 async fn blackholed_first_proxy_address_leaves_time_for_reachable_address() {
     // Supply the resolver result directly, without changing the host resolver.
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::start(Mode::Echo).await;
-    let provider = fixture.provider();
-    let addresses = [
-        blackhole.local_addr().unwrap(),
-        fixture.endpoint.local_addr().unwrap(),
-    ];
-    let deadline = tokio::time::Instant::now() + provider.spec.request_timeout;
+    let reachable = fixture.endpoint.local_addr().unwrap();
+    let factory = Arc::new(HoldingUdpFactory {
+        hold_from: reachable,
+        hold: Mutex::new(None),
+    });
+    let provider = fixture.provider().with_udp_factory(factory.clone());
+    let addresses = [blackhole.local_addr().unwrap(), reachable];
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     {
         let _connecting = provider.connect_lock.lock().await;
-        tokio::time::timeout_at(
-            deadline,
-            provider.connect_addresses(&provider.spec.host, &addresses, deadline),
-        )
-        .await
-        .expect("first address must not consume the whole deadline")
-        .unwrap();
+        provider
+            .connect_addresses(&provider.spec.host, &addresses, deadline)
+            .await
+            .expect("first address must not consume the whole deadline");
     }
     let mut packet = [0; 2048];
-    assert!(
-        blackhole.try_recv(&mut packet).is_ok(),
-        "first address was attempted"
-    );
-    tokio::time::timeout_at(deadline, echo(&provider, "never-resolve-locally.invalid"))
+    blackhole
+        .recv_from(&mut packet)
         .await
-        .unwrap();
+        .expect("first address was attempted");
+    echo(&provider, "never-resolve-locally.invalid").await;
     assert_eq!(fixture.connections.load(Ordering::SeqCst), 1);
+    tokio::time::resume();
+    factory.hold.lock().unwrap().take();
     provider.shutdown().await;
 }
 
@@ -470,7 +529,8 @@ async fn dial_timeout_resets_request_and_releases_admission() {
     let mut spec = fixture.spec();
     spec.request_timeout = Duration::from_millis(150);
     let provider = Http3TunnelProvider::with_root_certificates(spec, roots()).unwrap();
-    assert!(provider.dial("destination.invalid", 563).await.is_err());
+    let result = dial_past_its_deadline(&fixture, &provider).await;
+    assert!(matches!(result, Err(TunnelError::Http3Connect { cause, .. }) if is_deadline(cause)));
     assert_eq!(provider.permits.available_permits(), MAX_STREAMS);
     fixture
         .wait_until(|| fixture.cancelled.load(Ordering::SeqCst) == 1)
@@ -539,7 +599,9 @@ async fn write_half_close_preserves_response_reading() {
     stream.write_all(b"request").await.unwrap();
     stream.flush().await.unwrap();
     stream.shutdown().await.unwrap();
-    assert!(stream.write_all(b"late").await.is_err());
+    let late = stream.write_all(b"late").await.unwrap_err();
+    assert_eq!(late.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(stream_fault(&late), Some(TunnelStreamFault::WriteClosed));
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.unwrap();
     assert_eq!(response, b"after-fin");
@@ -548,14 +610,27 @@ async fn write_half_close_preserves_response_reading() {
 
 #[tokio::test]
 async fn resets_and_illegal_trailers_are_errors_not_clean_eof() {
-    for mode in [Mode::Reset, Mode::Trailers] {
+    for (mode, kind, fault) in [
+        (
+            Mode::Reset,
+            std::io::ErrorKind::ConnectionReset,
+            TunnelStreamFault::Closed,
+        ),
+        (
+            Mode::Trailers,
+            std::io::ErrorKind::InvalidData,
+            TunnelStreamFault::Trailers,
+        ),
+    ] {
         let fixture = Fixture::start(mode).await;
         let provider = fixture.provider();
         let mut stream = provider.dial("destination.invalid", 563).await.unwrap();
         if matches!(mode, Mode::Reset) {
             stream.write_all(b"reset now").await.unwrap();
         }
-        assert!(stream.read_to_end(&mut Vec::new()).await.is_err());
+        let error = stream.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(stream_fault(&error), Some(fault));
         provider.shutdown().await;
     }
 }
@@ -573,15 +648,13 @@ async fn writes_apply_backpressure_and_cancel_promptly() {
     let fixture = Fixture::start(Mode::NoRead).await;
     let provider = fixture.provider();
     let mut stream = provider.dial("destination.invalid", 563).await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(150), async {
-            for _ in 0..1024 {
-                stream.write_all(&[0; 65536]).await.unwrap();
-            }
-        })
-        .await
-        .is_err()
-    );
+    // The proxy reads nothing. The stream takes what the proxy's window holds
+    // whole, a chunk the writer has sent part of, and one in the queue. That
+    // one cannot leave the queue, so the next write waits.
+    for _ in 0..FIXTURE_STREAM_WINDOW / WRITE_CHUNK + 1 {
+        stream.write_all(&[0; WRITE_CHUNK]).await.unwrap();
+    }
+    assert!(poll_once(stream.write(&[0])).is_pending());
     provider.shutdown().await;
     assert!(stream.flush().await.is_err());
 }
@@ -596,14 +669,7 @@ async fn admission_is_bounded_and_waiting_can_be_cancelled() {
         .acquire_many_owned(MAX_STREAMS as u32)
         .await
         .unwrap();
-    assert!(
-        timeout(
-            Duration::from_millis(50),
-            provider.dial("destination.invalid", 563)
-        )
-        .await
-        .is_err()
-    );
+    assert!(poll_once(provider.dial("destination.invalid", 563)).is_pending());
     assert!(fixture.authorities.lock().unwrap().is_empty());
     drop(permit);
     echo(&provider, "destination.invalid").await;
@@ -753,11 +819,8 @@ async fn dropping_a_pending_read_does_not_interrupt_another_stream() {
     let fixture = Fixture::start(Mode::Echo).await;
     let provider = fixture.provider();
     let mut old = provider.dial("old.invalid", 563).await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(30), old.read_u8())
-            .await
-            .is_err()
-    );
+    // Nothing was written, so the echo has nothing to answer with.
+    assert!(poll_once(old.read_u8()).is_pending());
     drop(old);
     echo(&provider, "alive.invalid").await;
     assert_eq!(fixture.connections.load(Ordering::SeqCst), 1);
@@ -800,7 +863,7 @@ async fn authenticated_socks_front_uses_http3_and_revision_change_revokes_it() {
         .ensure_tunnel_with(
             "h3",
             "1",
-            Duration::from_secs(3),
+            LONGEST_DEADLINE,
             Arc::new(NoopTunnelObserver),
             Socks5Credentials::new("local".into(), "local-only".into()).unwrap(),
             make,
@@ -837,7 +900,7 @@ async fn authenticated_socks_front_uses_http3_and_revision_change_revokes_it() {
         .ensure_tunnel_with(
             "h3",
             "2",
-            Duration::from_secs(3),
+            LONGEST_DEADLINE,
             Arc::new(NoopTunnelObserver),
             front.credentials,
             make,
@@ -878,16 +941,11 @@ async fn unreachable_udp_proxy_never_uses_tcp_or_direct_destination() {
             .await
             .is_err()
     );
-    assert!(
-        timeout(Duration::from_millis(30), proxy_tcp.accept())
-            .await
-            .is_err()
-    );
-    assert!(
-        timeout(Duration::from_millis(30), destination.accept())
-            .await
-            .is_err()
-    );
+    // A connection made by the dial would be in the listener's backlog.
+    for listener in [proxy_tcp, destination] {
+        let refused = listener.into_std().unwrap().accept().unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    }
     provider.shutdown().await;
 }
 
@@ -989,10 +1047,7 @@ impl crate::endpoint::UdpSocketFactory for NoIpv6UdpFactory {
     fn bind(&self, peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
         self.0.lock().unwrap().push(peer);
         if peer.is_ipv6() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "no IPv6 on this host",
-            ));
+            return Err(std::io::ErrorKind::AddrNotAvailable.into());
         }
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
         socket.set_nonblocking(true)?;

@@ -16,6 +16,7 @@ use quic::RecvStream;
 use quic::StreamId;
 use tokio::sync::mpsc;
 
+use crate::error::{ErrorCause, FrameKind};
 use crate::{
     connection::ConnectionInner,
     error::{internal_error::InternalConnectionError, Code, ConnectionError},
@@ -272,7 +273,7 @@ where
                 return Poll::Ready(Err(self.inner.handle_connection_error(
                     InternalConnectionError::new(
                         Code::H3_FRAME_UNEXPECTED,
-                        format!("on server control stream: {:?}", frame),
+                        ErrorCause::NotForServer(FrameKind::from(frame)),
                     ),
                 )));
             }
@@ -311,10 +312,8 @@ where
 {
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn drop(&mut self) {
-        self.inner.close_connection(
-            Code::H3_NO_ERROR,
-            "Connection was closed by the server".to_string(),
-        );
+        self.inner
+            .close_connection(Code::H3_NO_ERROR, &ErrorCause::ClosedByServer);
     }
 }
 

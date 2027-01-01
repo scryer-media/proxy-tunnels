@@ -150,7 +150,7 @@ pub struct SshTunnelProvider {
     source: Mutex<Option<std::net::SocketAddr>>,
     host_key: Arc<Mutex<HostKeyState>>,
     /// The key exchange algorithm the latest handshake or rekey settled on.
-    negotiated_kex: Arc<Mutex<Option<String>>>,
+    negotiated_kex: Arc<Mutex<Option<russh::kex::Name>>>,
     /// The host-key algorithm the latest handshake or rekey settled on.
     negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
     /// The version string the server sent on the latest handshake.
@@ -904,7 +904,7 @@ struct SshClientHandler {
     /// mismatch can be retried with the other host-key types.
     presented_algorithm: Arc<Mutex<Option<Algorithm>>>,
     /// Where each completed key exchange records the algorithm it used.
-    negotiated_kex: Arc<Mutex<Option<String>>>,
+    negotiated_kex: Arc<Mutex<Option<russh::kex::Name>>>,
     /// Where each completed key exchange records the host-key algorithm.
     negotiated_host_key: Arc<Mutex<Option<Algorithm>>>,
     /// Where each completed key exchange records the server's version string.
@@ -966,16 +966,15 @@ impl client::Handler for SshClientHandler {
     ) -> Result<(), Self::Error> {
         *self.server_ident.lock().expect("server ident") =
             Some(String::from_utf8_lossy(session.remote_sshid()).into_owned());
-        let kex = names.kex.as_ref();
         tracing::debug!(
             host = self.host.as_str(),
             port = self.port,
-            kex,
+            kex = names.kex.as_ref(),
             host_key = names.key.as_str(),
             cipher = names.cipher.as_ref(),
             "SSH key exchange completed"
         );
-        *self.negotiated_kex.lock().expect("negotiated kex") = Some(kex.to_string());
+        *self.negotiated_kex.lock().expect("negotiated kex") = Some(names.kex);
         *self
             .negotiated_host_key
             .lock()
@@ -1095,18 +1094,85 @@ pub(crate) fn decode_private_key(
                 crate::ConfigFault::SshKeyUnsupported { algorithm: None }
             }
             other => crate::ConfigFault::SshKeyUnreadable {
-                detail: other.to_string(),
+                fault: key_fault(&other),
             },
         })
     })?;
     if !is_supported_private_key(&key.algorithm()) {
         return Err(TunnelError::Configuration(
             crate::ConfigFault::SshKeyUnsupported {
-                algorithm: Some(key.algorithm().as_str().to_owned()),
+                algorithm: Some(key_algorithm(&key.algorithm())),
             },
         ));
     }
     Ok(key)
+}
+
+/// The key library's name for a key type, as this crate's.
+fn key_algorithm(algorithm: &Algorithm) -> crate::SshKeyAlgorithm {
+    use crate::SshKeyAlgorithm;
+    use russh::keys::EcdsaCurve;
+    match algorithm {
+        Algorithm::Dsa => SshKeyAlgorithm::Dsa,
+        Algorithm::Ecdsa { curve } => match curve {
+            EcdsaCurve::NistP256 => SshKeyAlgorithm::EcdsaNistP256,
+            EcdsaCurve::NistP384 => SshKeyAlgorithm::EcdsaNistP384,
+            EcdsaCurve::NistP521 => SshKeyAlgorithm::EcdsaNistP521,
+        },
+        Algorithm::Ed25519 => SshKeyAlgorithm::Ed25519,
+        Algorithm::Rsa { .. } => SshKeyAlgorithm::Rsa,
+        Algorithm::SkEcdsaSha2NistP256 => SshKeyAlgorithm::SkEcdsaNistP256,
+        Algorithm::SkEd25519 => SshKeyAlgorithm::SkEd25519,
+        Algorithm::MlDsa44Ed25519 => SshKeyAlgorithm::MlDsa44Ed25519,
+        Algorithm::Other(_) => SshKeyAlgorithm::Other,
+        // The library's enum is open to new ones.
+        _ => SshKeyAlgorithm::Other,
+    }
+}
+
+/// Why the key library could not read a key, as this crate's fault.
+///
+/// What is left to [`crate::SshKeyFault::Other`] is what reading a key never
+/// comes to (agents, known hosts, signatures) and what only exists with
+/// library features this crate does not turn on.
+fn key_fault(error: &russh::keys::Error) -> crate::SshKeyFault {
+    use crate::SshKeyFault;
+    use russh::keys::{Error, ssh_key};
+    match error {
+        Error::CouldNotReadKey => SshKeyFault::Format,
+        Error::KeyIsEncrypted => SshKeyFault::Encrypted,
+        Error::KeyIsCorrupt => SshKeyFault::Corrupt,
+        Error::UnknownAlgorithm(_) | Error::UnsupportedKeyType { .. } => {
+            SshKeyFault::AlgorithmUnknown
+        }
+        Error::IndexOutOfBounds => SshKeyFault::OutOfBounds,
+        Error::InvalidParameters => SshKeyFault::Parameters,
+        Error::IO(error) => SshKeyFault::Io { kind: error.kind() },
+        Error::Decode(_) => SshKeyFault::Base64,
+        Error::Utf8(_) => SshKeyFault::Utf8,
+        Error::SshEncoding(_) => SshKeyFault::Encoding,
+        Error::SshKey(error) => match error {
+            ssh_key::Error::AlgorithmUnknown => SshKeyFault::AlgorithmUnknown,
+            ssh_key::Error::AlgorithmUnsupported { algorithm } => {
+                SshKeyFault::AlgorithmUnsupported {
+                    algorithm: key_algorithm(algorithm),
+                }
+            }
+            ssh_key::Error::Crypto => SshKeyFault::Crypto,
+            ssh_key::Error::Encoding(_) => SshKeyFault::Encoding,
+            ssh_key::Error::Encrypted => SshKeyFault::Encrypted,
+            ssh_key::Error::FormatEncoding => SshKeyFault::FormatEncoding,
+            ssh_key::Error::Io(kind) => SshKeyFault::Io { kind: *kind },
+            ssh_key::Error::PublicKey => SshKeyFault::PublicKey,
+            ssh_key::Error::Ppk(_) => SshKeyFault::Ppk,
+            ssh_key::Error::TrailingData { remaining } => SshKeyFault::TrailingData {
+                remaining: *remaining,
+            },
+            ssh_key::Error::Version { number } => SshKeyFault::Version { number: *number },
+            _ => SshKeyFault::Other,
+        },
+        _ => SshKeyFault::Other,
+    }
 }
 
 // The server's reason for refusing a channel, by its RFC 4254 code.
@@ -1133,11 +1199,11 @@ mod tests {
     use super::*;
     use crate::provider::NoopTunnelObserver;
     use crate::test_support::{
-        CLIENT_ED25519_PEM, CLIENT_ED25519_PEM_PASSPHRASE, CLIENT_ED25519_PEM_WITH_PASSPHRASE,
-        CLIENT_MLDSA_PEM, CLIENT_MLDSA_PEM_PASSPHRASE, CLIENT_MLDSA_PEM_WITH_PASSPHRASE,
-        ECDSA_P256_PEM, HOST_ED25519_PEM, HOST_KEY_FINGERPRINT, HOST_MLDSA_PEM,
-        OTHER_HOST_MLDSA_PEM, SshServerDouble, SshServerOptions, TunnelledOrigin,
-        fingerprint_of_pem,
+        AuthMethod, CLIENT_ED25519_PEM, CLIENT_ED25519_PEM_PASSPHRASE,
+        CLIENT_ED25519_PEM_WITH_PASSPHRASE, CLIENT_MLDSA_PEM, CLIENT_MLDSA_PEM_PASSPHRASE,
+        CLIENT_MLDSA_PEM_WITH_PASSPHRASE, ECDSA_P256_PEM, HOST_ED25519_PEM, HOST_KEY_FINGERPRINT,
+        HOST_MLDSA_PEM, KeyExchange, OTHER_HOST_MLDSA_PEM, SshServerDouble, SshServerOptions,
+        TunnelledOrigin, fingerprint_of_pem,
     };
 
     #[test]
@@ -1195,24 +1261,67 @@ mod tests {
         assert_eq!(
             error,
             TunnelError::Configuration(crate::ConfigFault::SshKeyUnsupported {
-                algorithm: Some("ecdsa-sha2-nistp256".into()),
+                algorithm: Some(crate::SshKeyAlgorithm::EcdsaNistP256),
             })
         );
+        assert!(
+            error
+                .to_string()
+                .ends_with(" (this key is ecdsa-sha2-nistp256)")
+        );
+    }
+
+    #[test]
+    fn a_key_type_the_library_only_names_is_other() {
+        let named = Algorithm::new("frobnicate@example.test").expect("a well-formed name");
+        assert!(matches!(named, Algorithm::Other(_)));
+        assert_eq!(key_algorithm(&named), crate::SshKeyAlgorithm::Other);
+    }
+
+    #[test]
+    fn a_key_that_does_not_parse_has_a_typed_fault() {
+        let error = decode_private_key("not a key", None).expect_err("no key");
+        assert!(
+            matches!(
+                error,
+                TunnelError::Configuration(crate::ConfigFault::SshKeyUnreadable {
+                    fault: crate::SshKeyFault::Format
+                })
+            ),
+            "{error:?}"
+        );
+        for (given, fault) in [
+            (
+                russh::keys::Error::KeyIsCorrupt,
+                crate::SshKeyFault::Corrupt,
+            ),
+            (
+                russh::keys::ssh_key::Error::Crypto.into(),
+                crate::SshKeyFault::Crypto,
+            ),
+            (
+                russh::keys::ssh_key::Error::Namespace.into(),
+                crate::SshKeyFault::Other,
+            ),
+            (russh::keys::Error::AgentFailure, crate::SshKeyFault::Other),
+        ] {
+            assert_eq!(key_fault(&given), fault, "{given}");
+        }
     }
 
     /// Records what the engine reported, so the TOFU pin can be asserted.
     #[derive(Default)]
     struct RecordingObserver {
         pins: Mutex<Vec<(String, String)>>,
-        failures: Mutex<Vec<String>>,
+        failures: Mutex<Vec<(String, TunnelError)>>,
     }
 
     impl TunnelObserver for RecordingObserver {
-        fn tunnel_dial_failed(&self, proxy_config_id: &str, message: &str) {
+        fn tunnel_dial_failed(&self, proxy_config_id: &str, error: &TunnelError) {
             self.failures
                 .lock()
                 .expect("failures")
-                .push(format!("{proxy_config_id}: {message}"));
+                .push((proxy_config_id.to_string(), error.clone()));
         }
         fn tunnel_dial_succeeded(&self, _proxy_config_id: &str) {}
         fn host_key_pinned(&self, proxy_config_id: &str, fingerprint: &str) {
@@ -1480,12 +1589,15 @@ mod tests {
             SshTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver))
                 .await
                 .expect("ML-DSA key auth");
-            assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+            assert_eq!(server.accepted_auth(), vec![AuthMethod::PublicKey]);
         }
     }
 
     /// Establish the provider's session and report the key exchange it used.
-    async fn negotiated_kex_against(server: &SshServerDouble, proxy_config_id: &str) -> String {
+    async fn negotiated_kex_against(
+        server: &SshServerDouble,
+        proxy_config_id: &str,
+    ) -> russh::kex::Name {
         let provider = SshTunnelProvider::new(
             crate::test_support::spec_for(proxy_config_id, &server.host(), server.port()),
             Arc::new(RecordingObserver::default()),
@@ -1497,7 +1609,6 @@ mod tests {
             .negotiated_kex
             .lock()
             .expect("negotiated kex")
-            .clone()
             .expect("a key exchange completed");
         provider.shutdown().await;
         kex
@@ -1506,28 +1617,28 @@ mod tests {
     #[tokio::test]
     async fn a_server_offering_the_post_quantum_hybrid_negotiates_it() {
         let server = SshServerDouble::start(SshServerOptions {
-            kex_algorithms: Some(vec!["mlkem768x25519-sha256", "curve25519-sha256"]),
+            kex_algorithms: Some(vec![KeyExchange::MlKem768X25519, KeyExchange::Curve25519]),
             ..SshServerOptions::default()
         })
         .await;
         assert_eq!(
             negotiated_kex_against(&server, "proxy-pq").await,
-            "mlkem768x25519-sha256"
+            russh::kex::MLKEM768X25519_SHA256
         );
     }
 
     #[tokio::test]
     async fn a_curve25519_only_server_still_connects() {
         let server = SshServerDouble::start(SshServerOptions {
-            kex_algorithms: Some(vec!["curve25519-sha256"]),
+            kex_algorithms: Some(vec![KeyExchange::Curve25519]),
             ..SshServerOptions::default()
         })
         .await;
         assert_eq!(
             negotiated_kex_against(&server, "proxy-classic").await,
-            "curve25519-sha256"
+            russh::kex::CURVE25519
         );
-        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        assert_eq!(server.accepted_auth(), vec![AuthMethod::PublicKey]);
     }
 
     #[tokio::test]
@@ -1554,7 +1665,7 @@ mod tests {
             "the destination must have been forwarded by the SSH server"
         );
         assert_eq!(origin.request_lines().len(), 1);
-        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        assert_eq!(server.accepted_auth(), vec![AuthMethod::PublicKey]);
     }
 
     #[tokio::test]
@@ -1641,14 +1752,15 @@ mod tests {
         assert!(server.accepted_auth().is_empty());
         assert!(observer.pins.lock().expect("pins").is_empty());
         assert!(
-            matches!(error, TunnelError::Auth { .. }),
+            matches!(
+                &error,
+                TunnelError::Auth {
+                    username,
+                    cause: crate::AuthCause::KeyRejected,
+                    ..
+                } if username == "operator"
+            ),
             "expected an auth failure, got {error}"
-        );
-        assert!(
-            error
-                .to_string()
-                .starts_with("SSH authentication failed for operator@"),
-            "{error}"
         );
     }
 
@@ -1667,7 +1779,7 @@ mod tests {
         SshTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver))
             .await
             .expect("key auth");
-        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        assert_eq!(server.accepted_auth(), vec![AuthMethod::PublicKey]);
     }
 
     #[tokio::test]
@@ -1724,11 +1836,10 @@ mod tests {
         })
         .await;
         let origin = TunnelledOrigin::start("still here").await;
-        let provider = SshTunnelProvider::new(
-            crate::test_support::spec_for("proxy-silent", "seedbox.test", 22),
-            Arc::new(NoopTunnelObserver),
-        )
-        .with_transport(server.in_memory_transport());
+        let mut spec = crate::test_support::spec_for("proxy-silent", "seedbox.test", 22);
+        spec.request_timeout = std::time::Duration::from_secs(10);
+        let provider = SshTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
+            .with_transport(server.in_memory_transport());
 
         let error = provider
             .dial(&silent.0, silent.1)
@@ -1736,17 +1847,17 @@ mod tests {
             .err()
             .expect("a silent destination must not dial");
         assert!(
-            matches!(error, TunnelError::Dial { .. }),
+            matches!(
+                error,
+                TunnelError::Dial {
+                    cause: crate::DialCause::DestinationSilent,
+                    ..
+                }
+            ),
             "expected a dial failure, got {error}"
         );
-        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        assert_eq!(server.accepted_auth(), vec![AuthMethod::PublicKey]);
         assert_eq!(server.forwarded_targets(), vec![silent.clone()]);
-        assert!(
-            error
-                .to_string()
-                .contains("the destination did not answer in time"),
-            "{error}"
-        );
 
         // The double reaches the origin over real TCP, so the rest runs on
         // the real clock.
@@ -1757,7 +1868,7 @@ mod tests {
             .expect("second dial");
         let response = http_get_through(&mut stream, &origin.addr().to_string()).await;
         assert!(response.ends_with("still here"), "{response}");
-        assert_eq!(server.accepted_auth(), vec!["publickey".to_string()]);
+        assert_eq!(server.accepted_auth(), vec![AuthMethod::PublicKey]);
         assert_eq!(server.connections(), 1);
     }
 
@@ -2067,14 +2178,14 @@ mod tests {
     async fn a_withheld_authentication_reply_ends_at_the_request_timeout() {
         let asked = Arc::new(tokio::sync::Notify::new());
         let observer = Arc::new(RecordingObserver::default());
-        let provider = SshTunnelProvider::new(
-            crate::test_support::spec_for("proxy-withheld-auth", "seedbox.test", 22),
-            Arc::clone(&observer) as Arc<dyn TunnelObserver>,
-        )
-        .with_transport(Arc::new(ScriptedServers {
-            answers: Mutex::new([false, true].into_iter().collect()),
-            asked: Arc::clone(&asked),
-        }));
+        let mut spec = crate::test_support::spec_for("proxy-withheld-auth", "seedbox.test", 22);
+        spec.request_timeout = std::time::Duration::from_secs(10);
+        let provider =
+            SshTunnelProvider::new(spec, Arc::clone(&observer) as Arc<dyn TunnelObserver>)
+                .with_transport(Arc::new(ScriptedServers {
+                    answers: Mutex::new([false, true].into_iter().collect()),
+                    asked: Arc::clone(&asked),
+                }));
 
         let (first, ()) = tokio::join!(provider.prepare(), asked.notified());
         let error = first.expect_err("a withheld authentication reply must not connect");
@@ -2166,11 +2277,10 @@ mod tests {
         }
 
         fn provider(&self) -> SshTunnelProvider {
-            SshTunnelProvider::new(
-                crate::test_support::spec_for("proxy-early-output", "seedbox.test", 22),
-                Arc::new(NoopTunnelObserver),
-            )
-            .with_transport(Arc::new(self.clone()))
+            let mut spec = crate::test_support::spec_for("proxy-early-output", "seedbox.test", 22);
+            spec.request_timeout = std::time::Duration::from_secs(10);
+            SshTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
+                .with_transport(Arc::new(self.clone()))
         }
     }
 
@@ -2339,7 +2449,7 @@ mod tests {
     }
 
     impl TunnelObserver for RevocableObserver {
-        fn tunnel_dial_failed(&self, _proxy_config_id: &str, _message: &str) {}
+        fn tunnel_dial_failed(&self, _proxy_config_id: &str, _error: &TunnelError) {}
         fn tunnel_dial_succeeded(&self, _proxy_config_id: &str) {}
         fn host_key_pinned(&self, _proxy_config_id: &str, _fingerprint: &str) {}
         fn authorize_host_key(

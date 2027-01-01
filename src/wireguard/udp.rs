@@ -23,15 +23,18 @@ use crate::endpoint::DatagramSocket;
 use crate::error::TunnelError;
 use crate::wireguard::stack::StackShared;
 
-/// Why a datagram could not be received.
+/// Why a datagram could not be sent or received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum UdpFault {
-    /// Every later receive fails the same way.
+    /// Every later send and receive fails the same way.
     #[error("the tunnel has stopped")]
     Stopped,
     /// That datagram is gone; the next receive takes the one after it.
     #[error("the datagram did not fit in the supplied buffer")]
     Truncated,
+    /// Nothing was sent.
+    #[error("the tunnel has no address in that destination's family")]
+    Unaddressable,
 }
 
 impl From<UdpFault> for io::Error {
@@ -39,6 +42,7 @@ impl From<UdpFault> for io::Error {
         let kind = match fault {
             UdpFault::Stopped => io::ErrorKind::BrokenPipe,
             UdpFault::Truncated => io::ErrorKind::InvalidData,
+            UdpFault::Unaddressable => io::ErrorKind::InvalidInput,
         };
         Self::new(kind, fault)
     }
@@ -154,10 +158,7 @@ impl WgUdpSocket {
                         Err(udp::SendError::Unaddressable) => {
                             return (
                                 sent > before,
-                                Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "the tunnel has no address in that destination's family",
-                                ))),
+                                Poll::Ready(Err(UdpFault::Unaddressable.into())),
                             );
                         }
                     }

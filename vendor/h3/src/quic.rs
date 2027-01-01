@@ -13,6 +13,21 @@ use crate::error::Code;
 pub use crate::proto::stream::{InvalidStreamId, StreamId};
 pub use crate::stream::WriteBuf;
 
+/// What went wrong inside an implementation of the quic traits
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportFault {
+    /// Data was handed to a send stream that was not ready for it
+    SendNotReady,
+}
+
+impl Display for TransportFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SendNotReady => write!(f, "internal error in the http stack"),
+        }
+    }
+}
+
 /// Error type to communicate that the quic connection was closed
 ///
 /// This is used by to implement the quic abstraction traits
@@ -27,7 +42,7 @@ pub enum ConnectionErrorIncoming {
     Timeout,
     /// This variant can be used to signal, that an internal error occurred within the trait implementations
     /// h3 will close the connection with H3_INTERNAL_ERROR
-    InternalError(String),
+    InternalError(TransportFault),
     /// A unknown error occurred (not relevant to h3)
     ///
     /// For example when the quic implementation errors because of a protocol violation

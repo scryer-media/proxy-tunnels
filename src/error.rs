@@ -425,11 +425,10 @@ pub enum ConfigFault {
         crate::ED25519_ONLY_PRIVATE_KEY_MESSAGE,
         algorithm_suffix(algorithm)
     )]
-    SshKeyUnsupported { algorithm: Option<String> },
-    /// The key did not parse; `detail` is the parser's own words, shown
-    /// and never read.
-    #[error("the private key could not be read: {detail}")]
-    SshKeyUnreadable { detail: String },
+    SshKeyUnsupported { algorithm: Option<SshKeyAlgorithm> },
+    /// The key did not parse.
+    #[error("the private key could not be read: {fault}")]
+    SshKeyUnreadable { fault: SshKeyFault },
     #[error(
         "the SSH server at {host}:{port} runs commands with PowerShell, which remote commands do not support; set its default shell to cmd.exe"
     )]
@@ -438,6 +437,9 @@ pub enum ConfigFault {
     CommandEmpty,
     #[error("a remote command argument cannot contain a NUL byte")]
     CommandNul,
+    /// A signal that was reported by a server and has no name to send.
+    #[error("a signal SSH has no name for cannot be sent")]
+    SignalUnnamed,
     #[error("a remote program name cannot contain a double quote on a Windows server")]
     ProgramQuote,
     #[error(
@@ -470,11 +472,82 @@ fn role_prefix(role: Option<KeyRole>) -> String {
     role.map(|role| format!("{role}: ")).unwrap_or_default()
 }
 
-fn algorithm_suffix(algorithm: &Option<String>) -> String {
+fn algorithm_suffix(algorithm: &Option<SshKeyAlgorithm>) -> String {
     algorithm
         .as_ref()
         .map(|algorithm| format!(" (this key is {algorithm})"))
         .unwrap_or_default()
+}
+
+/// The type of an SSH key, displayed by its SSH name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum SshKeyAlgorithm {
+    #[error("ssh-dss")]
+    Dsa,
+    #[error("ecdsa-sha2-nistp256")]
+    EcdsaNistP256,
+    #[error("ecdsa-sha2-nistp384")]
+    EcdsaNistP384,
+    #[error("ecdsa-sha2-nistp521")]
+    EcdsaNistP521,
+    #[error("ssh-ed25519")]
+    Ed25519,
+    #[error("ssh-rsa")]
+    Rsa,
+    #[error("sk-ecdsa-sha2-nistp256@openssh.com")]
+    SkEcdsaNistP256,
+    #[error("sk-ssh-ed25519@openssh.com")]
+    SkEd25519,
+    #[error("ssh-mldsa44-ed25519")]
+    MlDsa44Ed25519,
+    /// One the key library carries only as a name.
+    #[error("of an unrecognized type")]
+    Other,
+}
+
+/// Why an SSH private key could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SshKeyFault {
+    /// It is in no format the key library reads.
+    #[error("Could not read key")]
+    Format,
+    #[error("The key is corrupt")]
+    Corrupt,
+    #[error("Unknown key algorithm")]
+    AlgorithmUnknown,
+    #[error("unsupported algorithm: {algorithm}")]
+    AlgorithmUnsupported { algorithm: SshKeyAlgorithm },
+    #[error("Index out of bounds")]
+    OutOfBounds,
+    #[error("Invalid parameters")]
+    Parameters,
+    #[error("Base64 decoding error")]
+    Base64,
+    #[error("the key is not UTF-8 text")]
+    Utf8,
+    /// Its fields are not encoded as SSH encodes them.
+    #[error("invalid SSH encoding")]
+    Encoding,
+    /// Its decryption failed, as with a wrong passphrase.
+    #[error("cryptographic error")]
+    Crypto,
+    #[error("private key is encrypted")]
+    Encrypted,
+    #[error("format encoding error")]
+    FormatEncoding,
+    #[error("public key is incorrect")]
+    PublicKey,
+    #[error("PPK parsing error")]
+    Ppk,
+    #[error("unexpected trailing data at end of message ({remaining} bytes)")]
+    TrailingData { remaining: usize },
+    #[error("version unsupported: {number}")]
+    Version { number: u32 },
+    #[error("{}", std::io::Error::from(*kind))]
+    Io { kind: std::io::ErrorKind },
+    /// A cause the key library gives no name of its own for.
+    #[error("the key library gave another cause")]
+    Other,
 }
 
 /// Why a WireGuard tunnel did not come up.
@@ -697,10 +770,39 @@ pub enum TunnelError {
     #[error("the remote command exited with status {code}")]
     RemoteExitStatus { code: u32 },
 
-    /// A remote command was ended by a signal. `signal` is the SSH signal
-    /// name without the `SIG` prefix, such as `TERM` or `KILL`.
+    /// A remote command was ended by a signal.
     #[error("the remote command was ended by signal {signal}")]
-    RemoteExitSignal { signal: String, core_dumped: bool },
+    RemoteExitSignal {
+        signal: crate::RemoteSignal,
+        core_dumped: bool,
+    },
+}
+
+impl TunnelError {
+    /// The I/O error kind for a caller who can only be given an
+    /// [`std::io::Error`]; the error itself travels inside it.
+    pub(crate) const fn io_kind(&self) -> std::io::ErrorKind {
+        match self {
+            Self::ChannelClosed { .. } => std::io::ErrorKind::UnexpectedEof,
+            Self::Configuration(_)
+            | Self::HostKeyMismatch { .. }
+            | Self::Connect { .. }
+            | Self::Auth { .. }
+            | Self::Dial { .. }
+            | Self::WireGuardConnect { .. }
+            | Self::AtCapacity { .. }
+            | Self::Engine(_)
+            | Self::ExecRefused { .. }
+            | Self::ForwardRefused { .. }
+            | Self::ConnectionLost { .. }
+            | Self::RemoteExitStatus { .. }
+            | Self::RemoteExitSignal { .. } => std::io::ErrorKind::ConnectionAborted,
+            #[cfg(feature = "http3")]
+            Self::Http3Connect { .. } | Self::Http3Tls { .. } | Self::Http3ProxyStatus { .. } => {
+                std::io::ErrorKind::ConnectionAborted
+            }
+        }
+    }
 }
 
 /// Signalled each time the full tunnel frees a socket slot.

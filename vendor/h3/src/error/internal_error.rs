@@ -4,7 +4,7 @@ use std::error::Error;
 
 use crate::{frame::FrameProtocolError, quic::ConnectionErrorIncoming};
 
-use super::codes::Code;
+use super::{cause::ErrorCause, codes::Code};
 use std::fmt::Display;
 
 /// This error type represents an internal error type, which is used
@@ -13,66 +13,68 @@ use std::fmt::Display;
 /// This error type is generated from the error types of h3s submodules or by the modules itself.
 ///
 /// This error type is used in functions which handle a http3 connection state
-#[derive(Debug, Clone, Hash)]
+#[derive(Debug, Clone)]
 pub struct InternalConnectionError {
     /// The error code
     pub(crate) code: Code,
-    /// The error message
-    pub(crate) message: String,
+    /// Why
+    pub(crate) cause: ErrorCause,
 }
 
 impl InternalConnectionError {
     /// Create a new internal connection error
-    pub fn new(code: Code, message: String) -> Self {
-        Self { code, message }
+    pub fn new(code: Code, cause: ErrorCause) -> Self {
+        Self { code, cause }
     }
     /// Creates a new internal connection error from a frame error
     pub fn got_frame_error(value: FrameProtocolError) -> Self {
         match value {
             FrameProtocolError::InvalidStreamId(id) => InternalConnectionError {
                 code: Code::H3_ID_ERROR,
-                message: format!("invalid stream id: {}", id),
+                cause: ErrorCause::InvalidStreamId(id),
             },
             FrameProtocolError::InvalidPushId(id) => InternalConnectionError {
                 code: Code::H3_ID_ERROR,
-                message: format!("invalid push id: {}", id),
+                cause: ErrorCause::InvalidPushId(id),
             },
             FrameProtocolError::Settings(error) => InternalConnectionError {
                 // TODO: Check spec which error code to return when a bad settings frame arrives on a stream which is not allowed to have settings
                 //       At the moment, because the Frame is parsed before the stream type is checked, the H3_SETTINGS_ERROR is returned.
                 //       Same for the InvalidStreamId and InvalidPushId
-                    code: Code::H3_SETTINGS_ERROR,
-                    message: error.to_string(),
+                code: Code::H3_SETTINGS_ERROR,
+                cause: ErrorCause::Settings(error),
             },
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
             //# These frame
             //# types MUST NOT be sent, and their receipt MUST be treated as a
             //# connection error of type H3_FRAME_UNEXPECTED.
             FrameProtocolError::ForbiddenFrame(number) => InternalConnectionError {
-                    code: Code::H3_FRAME_UNEXPECTED,
-                    message: format!("received a forbidden frame with number {}", number),
+                code: Code::H3_FRAME_UNEXPECTED,
+                cause: ErrorCause::ForbiddenFrame { ty: number },
             },
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
             //# A frame payload that contains additional bytes
             //# after the identified fields or a frame payload that terminates before
             //# the end of the identified fields MUST be treated as a connection
             //# error of type H3_FRAME_ERROR.
-            FrameProtocolError::InvalidFrameValue | FrameProtocolError::Malformed => InternalConnectionError {
-                code: Code::H3_FRAME_ERROR,
-                message: "frame payload that contains additional bytes after the identified fields or a frame payload that terminates before the end of the identified fields".to_string(),
-            },
+            FrameProtocolError::InvalidFrameValue | FrameProtocolError::Malformed => {
+                InternalConnectionError {
+                    code: Code::H3_FRAME_ERROR,
+                    cause: ErrorCause::FramePayload,
+                }
+            }
             //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
             //# H3_EXCESSIVE_LOAD (0x0107):  The endpoint detected that its peer is
             //# exhibiting a behavior that might be generating excessive load.
             FrameProtocolError::PayloadTooLarge { ty, len } => InternalConnectionError {
                 code: Code::H3_EXCESSIVE_LOAD,
-                message: format!("payload of {} bytes is too large for frame 0x{:x}", len, ty),
+                cause: ErrorCause::PayloadTooLarge { ty, len },
             },
             FrameProtocolError::UnreadPayload => InternalConnectionError {
                 code: Code::H3_FRAME_UNEXPECTED,
-                message: "next frame requested before the payload was read".to_string(),
+                cause: ErrorCause::UnreadPayload,
             },
-            }
+        }
     }
 }
 
@@ -88,7 +90,7 @@ pub enum ErrorOrigin {
 impl Display for ErrorOrigin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ErrorOrigin::Internal(error) => write!(f, "Internal Error: {}", error.message),
+            ErrorOrigin::Internal(error) => write!(f, "Internal Error: {}", error.cause),
             ErrorOrigin::Quic(error) => write!(f, "Quic Error: {:?}", error),
         }
     }

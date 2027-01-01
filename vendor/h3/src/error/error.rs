@@ -1,7 +1,7 @@
 //! This is the public facing error types for the h3 crate
 use crate::quic::ConnectionErrorIncoming;
 
-use super::{codes::Code, internal_error::InternalConnectionError};
+use super::{cause::ErrorCause, codes::Code, internal_error::InternalConnectionError};
 
 /// This enum represents the closure of a connection because of an a closed quic connection
 /// This can be either from this endpoint because of a violation of the protocol or from the remote endpoint
@@ -57,7 +57,7 @@ impl ConnectionError {
 }
 
 /// This enum represents a local error
-#[derive(Debug, Clone, Hash)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum LocalError {
     #[non_exhaustive]
@@ -66,7 +66,7 @@ pub enum LocalError {
         /// The error code
         code: Code,
         /// The error reason
-        reason: String,
+        reason: ErrorCause,
     },
     #[non_exhaustive]
     /// Graceful closing of the connection initiated by the local peer
@@ -86,7 +86,7 @@ pub enum StreamError {
         /// The error code
         code: Code,
         /// The error reason
-        reason: String,
+        reason: ErrorCause,
     },
     /// The remote peer terminated the corresponding stream side
     ///
@@ -154,7 +154,7 @@ impl From<InternalConnectionError> for LocalError {
     fn from(err: InternalConnectionError) -> Self {
         LocalError::Application {
             code: err.code,
-            reason: err.message,
+            reason: err.cause,
         }
     }
 }

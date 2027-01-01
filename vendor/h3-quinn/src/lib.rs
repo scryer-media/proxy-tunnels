@@ -24,7 +24,9 @@ pub use quinn::{self, AcceptBi, AcceptUni, Endpoint, OpenBi, OpenUni, VarInt};
 
 use h3::{
     error::Code,
-    quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf},
+    quic::{
+        self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, TransportFault, WriteBuf,
+    },
 };
 use tokio_util::sync::ReusableBoxFuture;
 
@@ -517,7 +519,7 @@ where
             tracing::error!("send_data called while send stream is not ready");
             return Err(StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error: ConnectionErrorIncoming::InternalError(
-                    "internal error in the http stack".to_string(),
+                    TransportFault::SendNotReady,
                 ),
             });
         }

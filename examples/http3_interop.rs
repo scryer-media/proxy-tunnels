@@ -17,6 +17,23 @@ use tokio::{
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// Why a run failed, other than an error from the tunnel or the host.
+#[derive(Debug, thiserror::Error)]
+enum InteropFault {
+    #[error("usage: http3_interop PROXY_PORT CA_DER CONNECTIONS MIB_PER_CONNECTION")]
+    Usage,
+    #[error("fixture size outside bounds")]
+    Size,
+    #[error("proxy did not reject missing authentication with 407")]
+    NotRejected,
+    #[error("fixture payload mismatch")]
+    Mismatch,
+    #[error("fixture response too long")]
+    TooLong,
+    #[error("truncated fixture response")]
+    Truncated,
+}
+
 /// Connections the origin serves at a time: twice what one run may open.
 const MAX_ORIGIN_CONNECTIONS: usize = 256;
 /// Time a connection has to send its request, as long as a dial may take.
@@ -48,13 +65,13 @@ async fn serve_origin(mut socket: TcpStream) -> io::Result<()> {
 async fn main() -> Result<(), Error> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 4 {
-        return Err("usage: http3_interop PROXY_PORT CA_DER CONNECTIONS MIB_PER_CONNECTION".into());
+        return Err(InteropFault::Usage.into());
     }
     let port: u16 = args[0].parse()?;
     let connections: usize = args[2].parse()?;
     let mib: usize = args[3].parse()?;
     if !(1..=128).contains(&connections) || !(1..=1024).contains(&mib) {
-        return Err("fixture size outside bounds".into());
+        return Err(InteropFault::Size.into());
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.add(rustls::pki_types::CertificateDer::from(std::fs::read(
@@ -110,7 +127,7 @@ async fn main() -> Result<(), Error> {
         let unauthenticated = Http3TunnelProvider::with_root_certificates(rejected, roots)?;
         let rejection = unauthenticated.dial("127.0.0.1", origin.port()).await;
         unauthenticated.shutdown().await;
-        if !matches!(rejection, Err(TunnelError::Http3ProxyStatus { status: 407 })) { return Err("proxy did not reject missing authentication with 407".into()); }
+        if !matches!(rejection, Err(TunnelError::Http3ProxyStatus { status: 407 })) { return Err(InteropFault::NotRejected.into()); }
 
         let started = Instant::now();
         let mut jobs = JoinSet::new();
@@ -129,12 +146,12 @@ async fn main() -> Result<(), Error> {
                     let count = stream.read(&mut buffer).await?;
                     if count == 0 { break; }
                     for (offset, byte) in buffer[..count].iter().enumerate() {
-                        if *byte != ((received + offset) as u8).wrapping_add(seed) { return Err("fixture payload mismatch".into()); }
+                        if *byte != ((received + offset) as u8).wrapping_add(seed) { return Err(InteropFault::Mismatch.into()); }
                     }
                     received += count;
-                    if received > total { return Err("fixture response too long".into()); }
+                    if received > total { return Err(InteropFault::TooLong.into()); }
                 }
-                if received != total { return Err("truncated fixture response".into()); }
+                if received != total { return Err(InteropFault::Truncated.into()); }
                 Ok::<_, Error>(received)
             });
         }

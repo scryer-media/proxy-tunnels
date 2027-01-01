@@ -1041,7 +1041,7 @@ impl UdpTransportFactory for TunnelUdpFactory {
                     .transport
                     .bind(binding.peer)
                     .await
-                    .map_err(std::io::Error::other)?,
+                    .map_err(|error| std::io::Error::new(error.io_kind(), error))?,
             };
             *self.source.lock().expect("WireGuard source") = socket.local_addr();
             let socket = TunnelSocket::Datagram(socket);

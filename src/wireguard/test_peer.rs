@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 use crate::error::TunnelError;
-use crate::test_support::{HISTORY_ENTRIES, preview, remember};
+use crate::test_support::{FIXTURE_REQUEST_TIMEOUT, HISTORY_ENTRIES, preview, remember};
 use crate::wireguard::WireGuardSpec;
 use crate::wireguard::adapter::{DeviceToStack, StackToDevice, ip_channels};
 use crate::wireguard::spec::{DEFAULT_WIREGUARD_KEEPALIVE, DEFAULT_WIREGUARD_MTU, IpCidr};
@@ -402,12 +403,12 @@ impl WireGuardTestPeer {
     /// way a peer on the far side's network reaches a port the client listens
     /// on inside the tunnel. The client must have shaken hands first: until
     /// then the peer does not know where to send.
+    ///
+    /// Waits for as long as the connection takes: the client's tunnel accepts
+    /// it or refuses it.
     pub async fn dial_client(&self, port: u16) -> Result<WgTcpStream, TunnelError> {
         self._stack
-            .connect(
-                SocketAddr::new(IpAddr::V4(TEST_CLIENT_ADDRESS), port),
-                Duration::from_secs(10),
-            )
+            .connect_unbounded(SocketAddr::new(IpAddr::V4(TEST_CLIENT_ADDRESS), port))
             .await
     }
 
@@ -416,7 +417,9 @@ impl WireGuardTestPeer {
         self.requests.lock().expect("requests").clone()
     }
 
-    /// A [`WireGuardSpec`] a client can use to reach this peer.
+    /// A [`WireGuardSpec`] a client can use to reach this peer. Its
+    /// `request_timeout` is a day, so it never fires in a test; one about the
+    /// timeout sets its own.
     pub fn client_spec(&self, proxy_config_id: &str) -> WireGuardSpec {
         WireGuardSpec {
             proxy_config_id: proxy_config_id.to_string(),
@@ -431,7 +434,7 @@ impl WireGuardTestPeer {
             dns_servers: vec![IpAddr::V4(TEST_PEER_ADDRESS)],
             mtu: DEFAULT_WIREGUARD_MTU,
             persistent_keepalive: Some(DEFAULT_WIREGUARD_KEEPALIVE),
-            request_timeout: Duration::from_secs(10),
+            request_timeout: FIXTURE_REQUEST_TIMEOUT,
             max_sockets: super::DEFAULT_MAX_SOCKETS,
         }
     }
@@ -526,9 +529,8 @@ async fn serve_http(
             );
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;
+            // A dropped stream still delivers what was written, and its end.
             let _ = stream.shutdown().await;
-            // Give the FIN a chance to leave before the socket is retired.
-            tokio::time::sleep(Duration::from_millis(50)).await;
         });
     }
 }
@@ -544,107 +546,135 @@ async fn serve_http(
 const RELAY_QUEUE_FACTOR: usize = 16;
 
 /// Inside sources the relay carries at once. Each costs a loopback socket and
-/// a task; a nested tunnel is one source, and one more per reconnect.
+/// a task. Past it the least recently used one gives way to the arrival. A
+/// nested tunnel is one source, and one more per reconnect; the tests here
+/// and in the applications use fewer than ten.
 pub(super) const MAX_RELAY_ASSOCIATIONS: usize = 64;
 
-/// How long an inside source may send nothing before a new source may take
-/// its place: well past the longest interval between a tunnel's keepalives.
-pub(super) const RELAY_ASSOCIATION_IDLE: Duration = Duration::from_secs(300);
-
 /// The loopback socket that carries one inside source, and the task that
-/// relays its answers.
+/// relays its answers, which ends with the association.
 struct RelayAssociation {
     socket: Arc<tokio::net::UdpSocket>,
-    last_used: tokio::time::Instant,
+    /// When a datagram last went either way, on the relay's count of uses.
+    last_use: Arc<AtomicU64>,
     answers: tokio::task::AbortHandle,
 }
 
+impl RelayAssociation {
+    /// Whether the target's answers still find their way back.
+    fn is_live(&self) -> bool {
+        !self.answers.is_finished()
+    }
+}
+
+impl Drop for RelayAssociation {
+    fn drop(&mut self) {
+        self.answers.abort();
+    }
+}
+
+/// Counts the datagrams the relay carries, which orders its associations by
+/// use without a clock.
+#[derive(Clone, Default)]
+struct RelayUses(Arc<AtomicU64>);
+
+impl RelayUses {
+    fn mark(&self, last_use: &AtomicU64) {
+        let now = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        last_use.fetch_max(now, Ordering::SeqCst);
+    }
+}
+
 /// The relay's associations, by inside source. Dropping it ends them all.
-#[derive(Default)]
 pub(super) struct RelayAssociations {
     by_source: HashMap<SocketAddr, RelayAssociation>,
-    answers: tokio::task::JoinSet<()>,
+    uses: RelayUses,
 }
 
 impl RelayAssociations {
-    /// The socket that carries `source`, opening one if there is none. `None`
-    /// when the relay is at [`MAX_RELAY_ASSOCIATIONS`] and every association
-    /// is in use, or when no socket could be opened.
+    pub(super) fn new() -> Self {
+        Self {
+            by_source: HashMap::new(),
+            uses: RelayUses::default(),
+        }
+    }
+
+    /// The socket that carries `source`, opening one if there is none. At
+    /// [`MAX_RELAY_ASSOCIATIONS`] the least recently used association ends to
+    /// make room, answered or not. `None` only when no socket could be
+    /// opened.
     pub(super) async fn socket_for(
         &mut self,
         source: SocketAddr,
         target: SocketAddr,
         inside: &Arc<WgUdpSocket>,
     ) -> Option<Arc<tokio::net::UdpSocket>> {
-        while let Some(ended) = self.answers.try_join_next_with_id() {
-            self.forget(ended);
-        }
-        let now = tokio::time::Instant::now();
-        if let Some(association) = self.by_source.get_mut(&source) {
-            association.last_used = now;
+        if let Some(association) = self.by_source.get(&source)
+            && association.is_live()
+        {
+            self.uses.mark(&association.last_use);
             return Some(Arc::clone(&association.socket));
         }
-        // Only a new source asks for room, so nothing needs a timer.
-        self.by_source.retain(|_, association| {
-            let in_use = now - association.last_used < RELAY_ASSOCIATION_IDLE;
-            if !in_use {
-                association.answers.abort();
-            }
-            in_use
-        });
-        if self.by_source.len() >= MAX_RELAY_ASSOCIATIONS {
-            return None;
-        }
+        self.by_source
+            .retain(|_, association| association.is_live());
         let socket = relay_session_socket().ok()?;
         socket.connect(target).await.ok()?;
+        while self.by_source.len() >= MAX_RELAY_ASSOCIATIONS {
+            let idlest = self
+                .by_source
+                .iter()
+                .min_by_key(|(_, association)| association.last_use.load(Ordering::SeqCst))
+                .map(|(source, _)| *source)?;
+            self.by_source.remove(&idlest);
+        }
         let socket = Arc::new(socket);
-        let replies = Arc::clone(&socket);
-        let inside = Arc::clone(inside);
-        let answers = self.answers.spawn(async move {
-            let mut buffer = vec![0u8; RELAY_BUFFER];
-            while let Ok(read) = replies.recv(&mut buffer).await {
-                if inside.send_to(&buffer[..read], source).await.is_err() {
-                    return;
+        let last_use = Arc::new(AtomicU64::new(0));
+        self.uses.mark(&last_use);
+        let answers = tokio::spawn({
+            let replies = Arc::clone(&socket);
+            let inside = Arc::clone(inside);
+            let uses = self.uses.clone();
+            let last_use = Arc::clone(&last_use);
+            async move {
+                let mut buffer = vec![0u8; RELAY_BUFFER];
+                while let Ok(read) = replies.recv(&mut buffer).await {
+                    uses.mark(&last_use);
+                    if inside.send_to(&buffer[..read], source).await.is_err() {
+                        return;
+                    }
                 }
             }
-        });
+        })
+        .abort_handle();
         self.by_source.insert(
             source,
             RelayAssociation {
                 socket: Arc::clone(&socket),
-                last_used: now,
+                last_use,
                 answers,
             },
         );
         Some(socket)
     }
 
-    /// Remove the association whose answer task ended, so its source gets a
-    /// working one with its next datagram.
-    fn forget(&mut self, ended: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
-        let id = match ended {
-            Ok((id, ())) => id,
-            Err(error) => error.id(),
-        };
-        self.by_source
-            .retain(|_, association| association.answers.id() != id);
-    }
-
+    /// The sources whose associations are live.
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.by_source.len()
+    pub(super) fn sources(&self) -> std::collections::HashSet<SocketAddr> {
+        self.by_source
+            .iter()
+            .filter(|(_, association)| association.is_live())
+            .map(|(source, _)| *source)
+            .collect()
     }
 
-    /// End `source`'s answer task and take note that it ended.
+    /// End `source`'s answer task and wait until it has ended.
     #[cfg(test)]
     pub(super) async fn end_answers_of(&mut self, source: SocketAddr) {
-        self.by_source[&source].answers.abort();
-        let ended = self
-            .answers
-            .join_next_with_id()
-            .await
-            .expect("an answer task");
-        self.forget(ended);
+        let association = &self.by_source[&source];
+        association.answers.abort();
+        while association.is_live() {
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -660,13 +690,14 @@ async fn forward_udp(stack: WgStack, port: u16, target: SocketAddr, log: Arc<Mut
         return;
     };
     let inside = Arc::new(inside);
-    let mut associations = RelayAssociations::default();
+    let mut associations = RelayAssociations::new();
     let mut buffer = vec![0u8; RELAY_BUFFER];
     loop {
         let (read, source) = match inside.recv_datagram(&mut buffer).await {
             Ok(received) => received,
             Err(UdpFault::Truncated) => continue,
-            Err(UdpFault::Stopped) => return,
+            // Only a send is unaddressable.
+            Err(UdpFault::Stopped | UdpFault::Unaddressable) => return,
         };
         let datagram = &buffer[..read];
         let Some(socket) = associations.socket_for(source, target, &inside).await else {
@@ -733,7 +764,8 @@ pub(super) async fn serve_dns_on(
         let (read, from) = match socket.recv_datagram(&mut buffer).await {
             Ok(received) => received,
             Err(UdpFault::Truncated) => continue,
-            Err(UdpFault::Stopped) => return,
+            // Only a send is unaddressable.
+            Err(UdpFault::Stopped | UdpFault::Unaddressable) => return,
         };
         let Some((name, answer)) = build_dns_answer(&buffer[..read], &names) else {
             continue;

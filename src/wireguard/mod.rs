@@ -576,7 +576,7 @@ impl WireGuardTunnelProvider {
             }
             Err(error) => {
                 self.observer
-                    .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error.to_string());
+                    .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error);
                 Err(error)
             }
         }
@@ -1293,7 +1293,7 @@ impl WireGuardTunnelProvider {
     ) -> Result<WgTcpStream, TunnelError> {
         let tunnel = self.tunnel().await.inspect_err(|error| {
             self.observer
-                .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error.to_string());
+                .tunnel_dial_failed(&self.settings.spec.proxy_config_id, error);
         })?;
 
         // One deadline covers the whole dial: resolution, every address, and
@@ -1350,7 +1350,7 @@ impl WireGuardTunnelProvider {
             }
             Err(error) => {
                 self.observer
-                    .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error.to_string());
+                    .tunnel_dial_failed(&self.settings.spec.proxy_config_id, &error);
                 Err(error)
             }
         }

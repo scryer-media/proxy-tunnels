@@ -1,3 +1,4 @@
+use crate::error::FrameKind;
 use bytes::{Buf, BufMut, Bytes};
 use std::{
     convert::TryInto,
@@ -275,6 +276,26 @@ where
             }
             Frame::Headers(b) => buf.put_slice(b),
             _ => (),
+        }
+    }
+}
+
+impl From<&Frame<PayloadLen>> for FrameKind {
+    fn from(frame: &Frame<PayloadLen>) -> Self {
+        match frame {
+            Frame::Data(len) => FrameKind::Data { len: len.0 },
+            Frame::Headers(block) => FrameKind::Headers { len: block.len() },
+            Frame::Settings(_) => FrameKind::Settings,
+            Frame::CancelPush(id) => FrameKind::CancelPush { id: id.0 },
+            Frame::PushPromise(promise) => FrameKind::PushPromise { id: promise.id },
+            Frame::Goaway(id) => FrameKind::Goaway {
+                id: id.into_inner(),
+            },
+            Frame::MaxPushId(id) => FrameKind::MaxPushId { id: id.0 },
+            Frame::WebTransportStream(session) => FrameKind::WebTransportStream {
+                session: session.into_inner(),
+            },
+            Frame::Grease => FrameKind::Grease,
         }
     }
 }
@@ -617,12 +638,18 @@ impl Settings {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
+/// What is wrong with a SETTINGS frame
 pub enum SettingsError {
+    /// More settings than this endpoint holds
     Exceeded,
+    /// Cut short
     Malformed,
+    /// One setting given twice
     Repeated(SettingId),
+    /// A setting HTTP/3 forbids
     InvalidSettingId(u64),
+    /// A value its setting cannot have
     InvalidSettingValue(SettingId, u64),
 }
 

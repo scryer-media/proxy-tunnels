@@ -1,8 +1,11 @@
 //! Bytes from a hostile proxy: cut short, oversized, or cut very fine.
 use super::{tests::*, *};
 use bytes::Buf;
-use h3::quic::{
-    self, ConnectionErrorIncoming, RecvStream as _, StreamErrorIncoming, StreamId, WriteBuf,
+use h3::{
+    error::{Code, ConnectionError, ErrorCause, FrameKind, LocalError},
+    quic::{
+        self, ConnectionErrorIncoming, RecvStream as _, StreamErrorIncoming, StreamId, WriteBuf,
+    },
 };
 use std::{
     cell::Cell,
@@ -41,7 +44,7 @@ fn provider_for(server: &quinn::Endpoint) -> Http3TunnelProvider {
         host: "127.0.0.1".into(),
         port: server.local_addr().unwrap().port(),
         credentials: None,
-        request_timeout: Duration::from_secs(3),
+        request_timeout: LONGEST_DEADLINE,
     };
     Http3TunnelProvider::with_root_certificates(spec, roots()).unwrap()
 }
@@ -104,11 +107,31 @@ async fn data_cut_short_by_the_peer_is_an_error() {
     let mut stream = provider.dial("destination.invalid", 563).await.unwrap();
     assert!(stream.read(&mut [0; 8]).await.is_err());
     assert!(stream.read(&mut [0; 8]).await.is_err());
-    assert_eq!(
-        peer.await.unwrap(),
-        Some(h3::error::Code::H3_FRAME_ERROR.value())
-    );
+    assert_eq!(peer.await.unwrap(), Some(Code::H3_FRAME_ERROR.value()));
     provider.shutdown().await;
+}
+
+/// An empty DATA frame is no end: only the end of the stream is.
+#[tokio::test]
+async fn empty_data_frames_do_not_end_the_body() {
+    let (provider, peer) = RawPeer::answering(
+        &[
+            STATUS_200,
+            &[0x00, 0x00],
+            b"\x00\x03abc",
+            &[0x00, 0x00, 0x00, 0x00],
+            b"\x00\x03def",
+            &[0x00, 0x00],
+        ],
+        true,
+    )
+    .start();
+    let mut stream = provider.dial("destination.invalid", 563).await.unwrap();
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, b"abcdef");
+    provider.shutdown().await;
+    peer.await.unwrap();
 }
 
 #[tokio::test]
@@ -119,10 +142,7 @@ async fn bytes_before_the_cut_are_delivered_first() {
     stream.read_exact(&mut bytes).await.unwrap();
     assert_eq!(&bytes, b"abc");
     assert!(stream.read(&mut [0; 8]).await.is_err());
-    assert_eq!(
-        peer.await.unwrap(),
-        Some(h3::error::Code::H3_FRAME_ERROR.value())
-    );
+    assert_eq!(peer.await.unwrap(), Some(Code::H3_FRAME_ERROR.value()));
     provider.shutdown().await;
 }
 
@@ -141,7 +161,7 @@ async fn oversized_control_frames_are_refused_from_their_header() {
         let _ = provider.prepare().await;
         assert_eq!(
             peer.await.unwrap(),
-            Some(h3::error::Code::H3_EXCESSIVE_LOAD.value()),
+            Some(Code::H3_EXCESSIVE_LOAD.value()),
             "frame type {ty:#x}"
         );
         provider.shutdown().await;
@@ -158,10 +178,7 @@ async fn oversized_response_headers_are_refused_from_their_header() {
             ..
         })
     ));
-    assert_eq!(
-        peer.await.unwrap(),
-        Some(h3::error::Code::H3_EXCESSIVE_LOAD.value())
-    );
+    assert_eq!(peer.await.unwrap(), Some(Code::H3_EXCESSIVE_LOAD.value()));
     provider.shutdown().await;
 }
 
@@ -170,27 +187,27 @@ async fn oversized_frames_after_connect_are_refused_from_their_header() {
     let (provider, peer) = RawPeer::answering(&[STATUS_200, &[0x01], TOO_LONG], true).start();
     let mut stream = provider.dial("destination.invalid", 563).await.unwrap();
     assert!(stream.read(&mut [0; 8]).await.is_err());
-    assert_eq!(
-        peer.await.unwrap(),
-        Some(h3::error::Code::H3_EXCESSIVE_LOAD.value())
-    );
+    assert_eq!(peer.await.unwrap(), Some(Code::H3_EXCESSIVE_LOAD.value()));
     provider.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_control_frame_too_short_for_its_field_is_malformed() {
-    let peer = RawPeer {
-        control: [CONTROL, &[0x07, 0x00]].concat(),
-        end_control: true,
-        ..RawPeer::default()
-    };
-    let (provider, peer) = peer.start();
-    let _ = provider.prepare().await;
-    assert_eq!(
-        peer.await.unwrap(),
-        Some(h3::error::Code::H3_FRAME_ERROR.value())
-    );
-    provider.shutdown().await;
+    for ty in [0x03, 0x05, 0x07, 0x0d] {
+        let peer = RawPeer {
+            control: [CONTROL, &[ty, 0x00]].concat(),
+            end_control: true,
+            ..RawPeer::default()
+        };
+        let (provider, peer) = peer.start();
+        let _ = provider.prepare().await;
+        assert_eq!(
+            peer.await.unwrap(),
+            Some(Code::H3_FRAME_ERROR.value()),
+            "frame type {ty:#x}"
+        );
+        provider.shutdown().await;
+    }
 }
 
 /// The malformed section arrives with the interim one, on a stream left open.
@@ -279,6 +296,8 @@ impl Drop for Chunk {
 struct StreamScript {
     chunks: VecDeque<Bytes>,
     ended: bool,
+    /// Once the chunks are read, the transport fails for a cause of its own.
+    failed: bool,
     pulled: usize,
 }
 
@@ -326,6 +345,9 @@ impl quic::RecvStream for ScriptedStream {
                 script.pulled += 1;
                 Poll::Ready(Ok(Some(chunk)))
             }
+            None if script.failed => Poll::Ready(Err(StreamErrorIncoming::Unknown(Box::new(
+                std::io::Error::from(std::io::ErrorKind::Other),
+            )))),
             None if script.ended => Poll::Ready(Ok(None)),
             None => Poll::Pending,
         }
@@ -374,7 +396,7 @@ struct ScriptedConnection {
     request: ScriptedStream,
     control_accepted: Arc<AtomicBool>,
     request_accepted: Arc<AtomicBool>,
-    closed: Arc<Mutex<Option<h3::error::Code>>>,
+    closed: Arc<Mutex<Option<Code>>>,
 }
 
 impl quic::OpenStreams<Bytes> for ScriptedConnection {
@@ -395,7 +417,7 @@ impl quic::OpenStreams<Bytes> for ScriptedConnection {
         Poll::Ready(Ok(ScriptedStream::default()))
     }
 
-    fn close(&mut self, code: h3::error::Code, _: &[u8]) {
+    fn close(&mut self, code: Code, _: &[u8]) {
         self.closed.lock().unwrap().get_or_insert(code);
     }
 }
@@ -430,7 +452,7 @@ impl quic::Connection<Bytes> for ScriptedConnection {
 }
 
 /// Polls once. Nothing wakes a script, so what is pending now stays pending.
-fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+pub(super) fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
@@ -477,6 +499,10 @@ impl ScriptedClient {
     /// Lets the driver read all there is. Returns whether it goes on.
     fn drive(&mut self) -> bool {
         poll_once(poll_fn(|cx| self.driver.poll_close(cx))).is_pending()
+    }
+
+    fn closed_with(&self) -> Option<Code> {
+        *self.peer.closed.lock().unwrap()
     }
 
     fn respond(&mut self) {
@@ -553,8 +579,110 @@ fn unknown_frames_are_discarded_as_they_arrive() {
     assert!(!client.drive());
     assert_eq!(
         *client.peer.closed.lock().unwrap(),
-        Some(h3::error::Code::H3_FRAME_ERROR)
+        Some(Code::H3_FRAME_ERROR)
     );
+}
+
+#[test]
+fn an_unknown_frame_cut_short_is_malformed() {
+    let mut client = ScriptedClient::connect();
+    client.respond();
+    client.peer.request.push(&[0x21, 0x04, 0x00]);
+    client.peer.request.end();
+    assert!(ready(client.request.recv_data()).is_err());
+    assert!(!client.drive());
+    assert_eq!(client.closed_with(), Some(Code::H3_FRAME_ERROR));
+}
+
+#[test]
+fn frames_of_other_types_are_skipped_whole() {
+    let mut client = ScriptedClient::connect();
+    client.respond();
+    // Type 22, which nothing defines, and 95, which is reserved.
+    for header in [&[0x16, 0x06][..], &[0x40, 0x5f, 0x06]] {
+        client.peer.request.push(&[header, &[0; 6]].concat());
+        client.peer.request.push(b"\x00\x04next");
+        assert_eq!(client.data().as_deref(), Some(&b"next"[..]));
+    }
+}
+
+/// 65536 bytes are waited for; one more is refused from the header alone.
+#[test]
+fn the_payload_bound_is_exact() {
+    const LARGEST: &[u8] = &[0x80, 0x01, 0x00, 0x00];
+    for ty in [0x03, 0x04, 0x05, 0x07, 0x0d] {
+        let mut client = ScriptedClient::connect();
+        client.peer.control.push(&[&[ty], LARGEST].concat());
+        assert!(client.drive(), "frame type {ty:#x}");
+        let mut client = ScriptedClient::connect();
+        client.peer.control.push(&[&[ty], TOO_LONG].concat());
+        assert!(!client.drive(), "frame type {ty:#x}");
+        assert_eq!(
+            client.closed_with(),
+            Some(Code::H3_EXCESSIVE_LOAD),
+            "frame type {ty:#x}"
+        );
+    }
+    let mut client = ScriptedClient::connect();
+    client.peer.request.push(&[&[0x01], LARGEST].concat());
+    assert!(poll_once(client.request.recv_response()).is_pending());
+    let mut client = ScriptedClient::connect();
+    client.peer.request.push(&[&[0x01], TOO_LONG].concat());
+    assert!(ready(client.request.recv_response()).is_err());
+    assert!(!client.drive());
+    assert_eq!(client.closed_with(), Some(Code::H3_EXCESSIVE_LOAD));
+}
+
+#[test]
+fn asking_for_trailers_inside_a_data_frame_is_an_error() {
+    let mut client = ScriptedClient::connect();
+    client.respond();
+    client.peer.request.push(b"\x00\x04ab");
+    assert_eq!(client.data().as_deref(), Some(&b"ab"[..]));
+    assert!(ready(client.request.recv_trailers()).is_err());
+    let error = ready(poll_fn(|cx| client.driver.poll_close(cx)));
+    assert!(matches!(local_cause(&error), ErrorCause::UnreadPayload));
+    assert_eq!(client.closed_with(), Some(Code::H3_FRAME_UNEXPECTED));
+}
+
+/// Why this end closed the connection.
+fn local_cause(error: &ConnectionError) -> &ErrorCause {
+    match error {
+        ConnectionError::Local {
+            error: LocalError::Application { reason, .. },
+            ..
+        } => reason,
+        other => panic!("closed by this end: {other:?}"),
+    }
+}
+
+#[test]
+fn a_frame_out_of_place_is_named_by_type() {
+    let mut client = ScriptedClient::connect();
+    // The server's MAX_PUSH_ID, which only a client sends.
+    client.peer.control.push(&[0x0d, 0x01, 0x05]);
+    let error = ready(poll_fn(|cx| client.driver.poll_close(cx)));
+    let cause = local_cause(&error);
+    assert!(matches!(
+        cause,
+        ErrorCause::NotForClient(FrameKind::MaxPushId { id: 5 })
+    ));
+    assert_eq!(
+        cause.to_string(),
+        "on client control stream: MaxPushId(push 5)"
+    );
+}
+
+#[test]
+fn a_transport_failure_h3_has_no_name_for_keeps_its_source() {
+    let mut client = ScriptedClient::connect();
+    client.peer.control.script.lock().unwrap().failed = true;
+    let error = ready(poll_fn(|cx| client.driver.poll_close(cx)));
+    let ErrorCause::ControlStream(source) = local_cause(&error) else {
+        panic!("the control stream failed: {error:?}");
+    };
+    assert!(source.downcast_ref::<std::io::Error>().is_some());
+    assert_eq!(client.closed_with(), Some(Code::H3_CLOSED_CRITICAL_STREAM));
 }
 
 #[test]
@@ -583,7 +711,7 @@ fn reading_on_after_data_behind_trailers_stays_an_error() {
     assert!(!client.drive());
     assert_eq!(
         *client.peer.closed.lock().unwrap(),
-        Some(h3::error::Code::H3_FRAME_UNEXPECTED)
+        Some(Code::H3_FRAME_UNEXPECTED)
     );
 }
 

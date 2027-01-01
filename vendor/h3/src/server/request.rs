@@ -6,6 +6,7 @@ use http::{Request, StatusCode};
 #[cfg(feature = "tracing")]
 use tracing::instrument;
 
+use crate::error::ErrorCause;
 use crate::{
     connection::{self},
     error::{
@@ -96,7 +97,7 @@ where
                 self.frame_stream.reset(Code::H3_REQUEST_INCOMPLETE.value());
                 return Err(StreamError::StreamError {
                     code: Code::H3_REQUEST_INCOMPLETE,
-                    reason: "stream terminated without headers".to_string(),
+                    reason: ErrorCause::NoRequestHeaders,
                 });
             }
 
@@ -116,7 +117,7 @@ where
                 return Err(
                     self.handle_connection_error_on_stream(InternalConnectionError::new(
                         Code::H3_FRAME_UNEXPECTED,
-                        "first request frame is not headers".to_string(),
+                        ErrorCause::RequestNotHeaders,
                     )),
                 );
             }
@@ -135,7 +136,7 @@ where
                 return Err(
                     self.handle_connection_error_on_stream(InternalConnectionError {
                         code: Code::QPACK_DECOMPRESSION_FAILED,
-                        message: "Failed to decode headers".to_string(),
+                        cause: ErrorCause::DecodeHeaders,
                     }),
                 );
             }
@@ -232,7 +233,7 @@ where
 
                 return Err(StreamError::StreamError {
                     code: error_code,
-                    reason: format!("Malformed request with error: {}", err),
+                    reason: ErrorCause::MalformedRequest(Arc::new(err)),
                 });
             }
         };

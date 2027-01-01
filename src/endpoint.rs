@@ -235,7 +235,7 @@ mod tests {
     impl DatagramSocket for RecordingSocket {
         async fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<()> {
             if self.refuse.contains(&data[0]) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "refused"));
+                return Err(io::ErrorKind::InvalidInput.into());
             }
             self.sent.lock().unwrap().push((data.to_vec(), target));
             Ok(())

@@ -9,6 +9,7 @@ use futures_util::{future, ready};
 use pin_project_lite::pin_project;
 use tokio::io::ReadBuf;
 
+use crate::error::ErrorCause;
 use crate::{
     buf::BufList,
     error::{internal_error::InternalConnectionError, Code},
@@ -346,7 +347,7 @@ where
             let reult = VarInt::decode(&mut buf).map_err(|_| {
                 PollTypeError::InternalError(InternalConnectionError::new(
                     Code::H3_INTERNAL_ERROR,
-                    "Unexpected end parsing varint".to_string(),
+                    ErrorCause::StreamType,
                 ))
             })?;
 

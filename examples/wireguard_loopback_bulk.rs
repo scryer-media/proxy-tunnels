@@ -63,6 +63,30 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// Why a measurement did not start or did not finish.
+#[derive(Debug, thiserror::Error)]
+enum BulkFault {
+    #[error(
+        "usage: wireguard_loopback_bulk [direct-]download|[direct-]upload \
+         MIB STREAMS RUNS [TUNNELS [RATE [DELAY]]]"
+    )]
+    Usage,
+    #[error("TUNNELS is 1, 2 or 3")]
+    Tunnels,
+    #[error("mode is [direct-]download or [direct-]upload")]
+    Mode,
+    #[error("MIB must split evenly over STREAMS")]
+    Split,
+    #[error("child stdout")]
+    ChildStdout,
+    #[error("unexpected peer line: {0:?}")]
+    PeerLine(String),
+    #[error("expected {tunnels} peer ports: {line:?}")]
+    PeerPorts { tunnels: usize, line: String },
+    #[error("stream ended after {got} of {bytes} bytes")]
+    StreamEnded { got: u64, bytes: u64 },
+}
+
 const CHUNK: usize = 64 * 1024;
 
 /// The UDP port each relaying peer forwards, on its own tunnel address.
@@ -87,11 +111,7 @@ fn main() -> Result<(), Error> {
             (mode, mib, streams, runs, rest)
         }
         _ => {
-            return Err(
-                "usage: wireguard_loopback_bulk [direct-]download|[direct-]upload \
-                 MIB STREAMS RUNS [TUNNELS [RATE [DELAY]]]"
-                    .into(),
-            );
+            return Err(BulkFault::Usage.into());
         }
     };
     let tunnels: usize = rest.first().map_or(Ok(1), |value| value.parse())?;
@@ -100,20 +120,20 @@ fn main() -> Result<(), Error> {
         delay: rest.get(2).map_or(Ok(20), |value| value.parse())?,
     };
     if !(1..=3).contains(&tunnels) {
-        return Err("TUNNELS is 1, 2 or 3".into());
+        return Err(BulkFault::Tunnels.into());
     }
     let (upload, direct) = match mode.as_str() {
         "download" => (false, false),
         "upload" => (true, false),
         "direct-download" => (false, true),
         "direct-upload" => (true, true),
-        _ => return Err("mode is [direct-]download or [direct-]upload".into()),
+        _ => return Err(BulkFault::Mode.into()),
     };
     let bytes = mib.parse::<u64>()? * 1024 * 1024;
     let streams: u64 = streams.parse()?;
     let runs: usize = runs.parse()?;
     if streams == 0 || bytes % streams != 0 {
-        return Err("MIB must split evenly over STREAMS".into());
+        return Err(BulkFault::Split.into());
     }
     runtime.block_on(client(upload, direct, bytes, streams, runs, tunnels, link))
 }
@@ -464,13 +484,18 @@ async fn client(
         .stdout(Stdio::piped())
         .spawn()?;
     let mut ready = String::new();
-    std::io::BufReader::new(child.stdout.take().ok_or("child stdout")?).read_line(&mut ready)?;
+    std::io::BufReader::new(child.stdout.take().ok_or(BulkFault::ChildStdout)?)
+        .read_line(&mut ready)?;
     let fields: Vec<&str> = ready.split_whitespace().collect();
     let ["READY", source_port, ports @ ..] = fields.as_slice() else {
-        return Err(format!("unexpected peer line: {ready:?}").into());
+        return Err(BulkFault::PeerLine(ready).into());
     };
     if ports.len() != tunnels {
-        return Err(format!("expected {tunnels} peer ports: {ready:?}").into());
+        return Err(BulkFault::PeerPorts {
+            tunnels,
+            line: ready,
+        }
+        .into());
     }
     let spec = |level: usize, host: String, port: u16| -> Result<WireGuardSpec, Error> {
         Ok(WireGuardSpec {
@@ -609,7 +634,7 @@ async fn transfer(
         while got < bytes {
             let read = stream.read(&mut buffer).await?;
             if read == 0 {
-                return Err(format!("stream ended after {got} of {bytes} bytes").into());
+                return Err(BulkFault::StreamEnded { got, bytes }.into());
             }
             got += read as u64;
         }
