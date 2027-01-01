@@ -5,6 +5,7 @@ use quic::StreamId;
 #[cfg(feature = "tracing")]
 use tracing::instrument;
 
+use crate::error::ErrorCause;
 use crate::{
     connection::{self},
     error::{
@@ -106,7 +107,7 @@ where
                 //# connection error of type H3_FRAME_UNEXPECTED.
                 self.handle_connection_error_on_stream(InternalConnectionError::new(
                     Code::H3_FRAME_UNEXPECTED,
-                    "Stream finished without receiving response headers".to_string(),
+                    ErrorCause::NoResponseHeaders,
                 ))
             })?;
 
@@ -140,7 +141,7 @@ where
                     return Err(
                         self.handle_connection_error_on_stream(InternalConnectionError {
                             code: Code::QPACK_DECOMPRESSION_FAILED,
-                            message: "Failed to decode headers".to_string(),
+                            cause: ErrorCause::DecodeHeaders,
                         }),
                     )
                 }
@@ -153,7 +154,7 @@ where
             return Err(
                 self.handle_connection_error_on_stream(InternalConnectionError::new(
                     Code::H3_FRAME_UNEXPECTED,
-                    "First response frame is not headers".to_string(),
+                    ErrorCause::ResponseNotHeaders,
                 )),
             );
         };
@@ -165,7 +166,7 @@ where
                 self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
                 StreamError::StreamError {
                     code: Code::H3_MESSAGE_ERROR,
-                    reason: "Received malformed header".to_string(),
+                    reason: ErrorCause::MalformedResponse,
                 }
             })?
             .into_response_parts()
@@ -173,7 +174,7 @@ where
                 self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
                 StreamError::StreamError {
                     code: Code::H3_MESSAGE_ERROR,
-                    reason: "Received malformed header".to_string(),
+                    reason: ErrorCause::MalformedResponse,
                 }
             })?;
         let mut resp = Response::new(());

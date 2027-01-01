@@ -1,4 +1,4 @@
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use bytes::Buf;
 
@@ -18,6 +18,10 @@ use crate::{
     },
     quic::{BidiStream, RecvStream, SendStream},
 };
+
+/// `remaining_data` of a payload that ends with its stream, as WebTransport's does.
+/// `Frame::decode` never reports a DATA frame of this length.
+const UNTIL_END: usize = usize::MAX;
 
 /// Decodes Frames from the underlying QUIC stream
 pub struct FrameStream<S, B> {
@@ -54,38 +58,43 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Frame<PayloadLen>>, FrameStreamError>> {
-        assert!(
-            self.remaining_data == 0,
-            "There is still data to read, please call poll_data() until it returns None."
-        );
+        if self.remaining_data != 0 {
+            // `poll_data()` has not returned `None` yet, so what comes next in the
+            // stream is payload, not a frame header.
+            return Poll::Ready(Err(FrameStreamError::Proto(
+                FrameProtocolError::UnreadPayload,
+            )));
+        }
 
         loop {
-            let end = self.try_recv(cx)?;
-
-            return match self.decoder.decode(self.stream.buf_mut())? {
+            // Take what is buffered before reading more: a read returns flow control
+            // credit to the peer, so reading ahead of the caller would let it grow
+            // the buffer without end.
+            match self.decoder.decode(self.stream.buf_mut())? {
                 Some(Frame::Data(PayloadLen(len))) => {
                     self.remaining_data = len;
-                    Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))))
+                    return Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))));
                 }
                 frame @ Some(Frame::WebTransportStream(_)) => {
-                    self.remaining_data = usize::MAX;
-                    Poll::Ready(Ok(frame))
+                    self.remaining_data = UNTIL_END;
+                    return Poll::Ready(Ok(frame));
                 }
-                Some(frame) => Poll::Ready(Ok(Some(frame))),
-                None => match end {
-                    // Received a chunk but frame is incomplete, poll until we get `Pending`.
-                    Poll::Ready(false) => continue,
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(true) => {
-                        if self.stream.buf_mut().has_remaining() {
-                            // Reached the end of receive stream, but there is still some data:
-                            // The frame is incomplete.
-                            Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
-                        } else {
-                            Poll::Ready(Ok(None))
-                        }
-                    }
-                },
+                Some(frame) => return Poll::Ready(Ok(Some(frame))),
+                None => (),
+            }
+
+            let end = ready!(self.try_recv(cx))?;
+            if !end {
+                // The rest of an incomplete frame may come in very small chunks.
+                self.stream.buf_mut().join_tail();
+                continue;
+            }
+            return if self.stream.buf().has_remaining() || self.decoder.is_skipping() {
+                // Reached the end of receive stream, but there is still some data:
+                // The frame is incomplete.
+                Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
+            } else {
+                Poll::Ready(Ok(None))
             };
         }
     }
@@ -102,25 +111,22 @@ where
             return Poll::Ready(Ok(None));
         };
 
-        let end = match self.try_recv(cx) {
-            Poll::Ready(Ok(end)) => end,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => false,
-        };
-        let data = self.stream.buf_mut().take_chunk(self.remaining_data);
-
-        match (data, end) {
-            (None, true) => Poll::Ready(Ok(None)),
-            (None, false) => Poll::Pending,
-            (Some(d), true)
-                if d.remaining() < self.remaining_data
-                    && !self.stream.buf_mut().has_remaining() =>
-            {
-                Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
+        loop {
+            // As in `poll_next`, buffered bytes go first.
+            if let Some(data) = self.stream.buf_mut().take_chunk(self.remaining_data) {
+                if self.remaining_data != UNTIL_END {
+                    self.remaining_data -= data.remaining();
+                }
+                return Poll::Ready(Ok(Some(data)));
             }
-            (Some(d), _) => {
-                self.remaining_data -= d.remaining();
-                Poll::Ready(Ok(Some(d)))
+
+            let end = ready!(self.try_recv(cx))?;
+            if end {
+                return if self.remaining_data == UNTIL_END {
+                    Poll::Ready(Ok(None))
+                } else {
+                    Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
+                };
             }
         }
     }
@@ -135,7 +141,7 @@ where
     }
 
     pub(crate) fn is_eos(&self) -> bool {
-        self.stream.is_eos() && !self.stream.buf().has_remaining()
+        self.stream.is_eos() && !self.stream.buf().has_remaining() && !self.decoder.is_skipping()
     }
 
     fn try_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, FrameStreamError>> {
@@ -205,9 +211,15 @@ where
 #[derive(Default)]
 pub struct FrameDecoder {
     expected: Option<usize>,
+    // Payload of an unknown frame still to be discarded as it arrives
+    skip: u64,
 }
 
 impl FrameDecoder {
+    fn is_skipping(&self) -> bool {
+        self.skip != 0
+    }
+
     fn decode<B: Buf>(
         &mut self,
         src: &mut BufList<B>,
@@ -215,6 +227,12 @@ impl FrameDecoder {
         // Decode in a loop since we ignore unknown frames, and there may be
         // other frames already in our BufList.
         loop {
+            if self.skip != 0 {
+                let buffered = self.skip.min(src.remaining() as u64);
+                src.advance(buffered as usize);
+                self.skip -= buffered;
+            }
+
             if !src.has_remaining() {
                 return Ok(None);
             }
@@ -232,7 +250,7 @@ impl FrameDecoder {
             };
 
             match decoded {
-                Err(frame::FrameError::UnknownFrame(_ty)) => {
+                Err(frame::FrameError::UnknownFrame { ty: _ty, unread }) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
                     //# Endpoints MUST
                     //# NOT consider these frames to have any meaning upon receipt.
@@ -240,6 +258,7 @@ impl FrameDecoder {
                     trace!("ignore unknown frame type {:#x}", _ty);
 
                     src.advance(pos);
+                    self.skip = unread;
                     self.expected = None;
                     continue;
                 }
@@ -279,6 +298,11 @@ impl FrameDecoder {
                 Err(frame::FrameError::Malformed) => {
                     return Err(FrameStreamError::Proto(FrameProtocolError::Malformed));
                 }
+                Err(frame::FrameError::PayloadTooLarge { ty, len }) => {
+                    return Err(FrameStreamError::Proto(
+                        FrameProtocolError::PayloadTooLarge { ty, len },
+                    ));
+                }
             }
         }
     }
@@ -301,6 +325,13 @@ pub enum FrameProtocolError {
     Settings(SettingsError),
     InvalidStreamId(InvalidStreamId),
     InvalidPushId(InvalidPushId),
+    /// A frame that must be held whole declared more payload than is accepted
+    PayloadTooLarge {
+        ty: u64,
+        len: u64,
+    },
+    /// The next frame was asked for before the payload of the last one was read
+    UnreadPayload,
 }
 
 #[cfg(test)]
@@ -443,9 +474,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic(
-        expected = "There is still data to read, please call poll_data() until it returns None"
-    )]
     async fn poll_next_reamining_data() {
         let mut recv = FakeRecv::default();
         let mut buf = BytesMut::with_capacity(64);
@@ -460,8 +488,11 @@ mod tests {
             Ok(Some(Frame::Data(PayloadLen(4))))
         );
 
-        // There is still data to consume, poll_next should panic
-        let _ = poll_fn(|cx| stream.poll_next(cx)).await;
+        // There is still data to consume
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::Proto(FrameProtocolError::UnreadPayload))
+        );
     }
 
     #[tokio::test]
@@ -510,8 +541,25 @@ mod tests {
             |cx| stream.poll_next(cx),
             Ok(Some(Frame::Data(PayloadLen(4))))
         );
+        // The bytes that did arrive come first
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if &*b == b"b"
+        );
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Err(FrameStreamError::UnexpectedEnd)
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_next_unknown_frame_cut_short() {
+        let mut recv = FakeRecv::default();
+        recv.chunk(Bytes::from_static(&[0x21, 4, 0]));
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
             Err(FrameStreamError::UnexpectedEnd)
         );
     }

@@ -1433,6 +1433,15 @@ impl WgStack {
         self.connect_sized(remote, timeout, None).await
     }
 
+    /// As [`Self::connect`], for as long as the far side takes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn connect_unbounded(
+        &self,
+        remote: SocketAddr,
+    ) -> Result<WgTcpStream, TunnelError> {
+        self.open(remote, None, None).await
+    }
+
     /// Open a TCP connection to `remote` through the tunnel, its socket
     /// holding `buffers` instead of the stack's default sizes.
     pub async fn connect_with(
@@ -1448,6 +1457,15 @@ impl WgStack {
         &self,
         remote: SocketAddr,
         timeout: Duration,
+        buffers: Option<TcpBuffers>,
+    ) -> Result<WgTcpStream, TunnelError> {
+        self.open(remote, Some(timeout), buffers).await
+    }
+
+    async fn open(
+        &self,
+        remote: SocketAddr,
+        timeout: Option<Duration>,
         buffers: Option<TcpBuffers>,
     ) -> Result<WgTcpStream, TunnelError> {
         let slot = self.shared.claim_socket()?;
@@ -2401,7 +2419,7 @@ mod resource_tests {
         assert_eq!(stack.shared.dns_slots.available_permits(), DNS_QUERY_SLOTS);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dns_capacity_wait_uses_the_callers_deadline() {
         let stack = isolated_stack();
         let _held = stack
@@ -2414,7 +2432,16 @@ mod resource_tests {
             .resolve("example.test", Duration::from_millis(10))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("timed out waiting"));
+        assert!(
+            matches!(
+                error,
+                TunnelError::Dial {
+                    cause: crate::DialCause::Name(crate::NameFault::SlotTimedOut),
+                    ..
+                }
+            ),
+            "{error}"
+        );
         drop(_held);
         assert_eq!(stack.shared.dns_slots.available_permits(), DNS_QUERY_SLOTS);
     }
@@ -2668,6 +2695,8 @@ mod link_tests {
         /// While set, the wire drops what it carries, near to far (`[0]`)
         /// or far to near (`[1]`), and keeps both stacks running.
         cuts: [Arc<std::sync::atomic::AtomicBool>; 2],
+        /// One permit for every FIN a cut wire dropped.
+        lost_fins: Arc<tokio::sync::Semaphore>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
     }
 
@@ -2757,20 +2786,25 @@ mod link_tests {
         );
         let syns = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cuts: [Arc<std::sync::atomic::AtomicBool>; 2] = Default::default();
+        let lost_fins = Arc::new(tokio::sync::Semaphore::new(0));
         let wire = |mut from: crate::wireguard::adapter::StackToDevice,
                     mut to: crate::wireguard::adapter::DeviceToStack,
                     cut: &Arc<std::sync::atomic::AtomicBool>| {
             let syns = Arc::clone(&syns);
             let cut = Arc::clone(cut);
+            let lost_fins = Arc::clone(&lost_fins);
             tokio::spawn(async move {
                 let mut pool = PacketBufPool::new(1);
                 while let Ok(packets) = from.recv(&mut pool).await {
                     let packets: Vec<_> = packets.collect();
                     for packet in packets {
+                        let bytes: gotatun::packet::Packet = packet.into();
                         if cut.load(Ordering::SeqCst) {
+                            if tcp_control(&bytes[..]) == Some(smoltcp::wire::TcpControl::Fin) {
+                                lost_fins.add_permits(1);
+                            }
                             continue;
                         }
-                        let bytes: gotatun::packet::Packet = packet.into();
                         if let Some(syn) = syn_in(&bytes[..]) {
                             syns.lock().unwrap().push(syn);
                         }
@@ -2793,6 +2827,7 @@ mod link_tests {
             far,
             syns,
             cuts,
+            lost_fins,
         }
     }
 
@@ -3730,6 +3765,190 @@ mod link_tests {
         );
     }
 
+    /// A DNS query for `name`'s IPv4 addresses.
+    fn dns_query(name: &str) -> Vec<u8> {
+        let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        query
+    }
+
+    /// A datagram larger than the test peer's resolver reads costs that
+    /// datagram only: the resolver answers the query after it.
+    #[tokio::test]
+    async fn the_test_resolver_goes_on_after_an_oversized_datagram() {
+        let pair = pair_of(
+            StackConfig {
+                mtu: 3000,
+                ..config("10.9.0.1/24")
+            },
+            StackConfig {
+                mtu: 3000,
+                ..config("10.9.0.2/24")
+            },
+        );
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolver = pair.far.bind_udp(53).unwrap();
+        let client = pair.near.bind_udp(0).unwrap();
+        let to = SocketAddr::new(FAR.ip(), 53);
+        // Both are queued before the resolver reads either.
+        client.send_to(&[0; 2000], to).await.unwrap();
+        client
+            .send_to(&dns_query("origin.tunnel.test"), to)
+            .await
+            .unwrap();
+        let serving = tokio::spawn(crate::wireguard::test_peer::serve_dns_on(
+            resolver,
+            HashMap::from([(
+                "origin.tunnel.test".to_string(),
+                vec!["10.9.0.2".parse().unwrap()],
+            )]),
+            Arc::clone(&queries),
+        ));
+
+        let mut answer = [0; 512];
+        let (read, from) = client.recv_from(&mut answer).await.unwrap();
+        assert_eq!(from, to);
+        assert!(answer[..read].ends_with(&[10, 9, 0, 2]));
+        assert_eq!(*queries.lock().unwrap(), ["origin.tunnel.test"]);
+        serving.abort();
+    }
+
+    /// The two ends of a receive are told apart by type: one datagram that
+    /// did not fit, and the tunnel's stop.
+    #[tokio::test]
+    async fn an_oversized_datagram_is_told_apart_from_a_stopped_tunnel() {
+        use crate::wireguard::udp::UdpFault;
+
+        let pair = pair();
+        let bound = pair.far.bind_udp(6881).unwrap();
+        let sender = pair.near.bind_udp(0).unwrap();
+        let to = SocketAddr::new(FAR.ip(), 6881);
+        sender.send_to(b"too long", to).await.unwrap();
+        sender.send_to(b"fits", to).await.unwrap();
+
+        let mut heard = [0u8; 4];
+        assert_eq!(
+            bound.recv_datagram(&mut heard).await,
+            Err(UdpFault::Truncated)
+        );
+        let (read, _) = bound.recv_datagram(&mut heard).await.unwrap();
+        assert_eq!(&heard[..read], b"fits");
+
+        sender.send_to(b"too long", to).await.unwrap();
+        let error = bound.recv_from(&mut heard).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::io::Error::from(UdpFault::Stopped).kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        let nowhere = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 6881);
+        let error = sender.send_to(b"lost", nowhere).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref(),
+            Some(&UdpFault::Unaddressable)
+        );
+    }
+
+    /// Sends `text` through `socket` and waits until the echo behind it has
+    /// been heard at `client`, inside the tunnel.
+    async fn relayed_echo(
+        socket: &tokio::net::UdpSocket,
+        echo: &tokio::net::UdpSocket,
+        client: &WgUdpSocket,
+        text: &[u8],
+    ) {
+        socket.send(text).await.unwrap();
+        let mut heard = [0u8; 16];
+        let (read, from) = echo.recv_from(&mut heard).await.unwrap();
+        echo.send_to(&heard[..read], from).await.unwrap();
+        let (read, _) = client.recv_datagram(&mut heard).await.unwrap();
+        assert_eq!(&heard[..read], text);
+    }
+
+    /// The inside source the relay tests number `index`.
+    fn relay_source(index: usize) -> SocketAddr {
+        SocketAddr::new("10.9.0.1".parse().unwrap(), index as u16 + 1)
+    }
+
+    /// The test peer's relay carries a bounded number of sources. At the
+    /// bound an answered one not used since gives way too, and one whose
+    /// answers ended is opened again.
+    #[tokio::test]
+    async fn the_test_relay_bounds_its_associations() {
+        use crate::wireguard::test_peer::{MAX_RELAY_ASSOCIATIONS, RelayAssociations};
+
+        let pair = pair();
+        let inside = Arc::new(pair.far.bind_udp(0).unwrap());
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        let source = relay_source;
+        let client = pair.near.bind_udp(source(0).port()).unwrap();
+
+        let mut relay = RelayAssociations::new();
+        let answered = relay.socket_for(source(0), target, &inside).await.unwrap();
+        relayed_echo(&answered, &echo, &client, b"asked").await;
+        let first = relay.socket_for(source(1), target, &inside).await.unwrap();
+        for index in 2..=MAX_RELAY_ASSOCIATIONS {
+            let opened = relay.socket_for(source(index), target, &inside).await;
+            assert!(opened.is_some());
+        }
+        let mut carried: std::collections::HashSet<_> =
+            (1..=MAX_RELAY_ASSOCIATIONS).map(source).collect();
+        assert_eq!(relay.sources(), carried, "the answered one gave way");
+
+        relay.end_answers_of(source(1)).await;
+        carried.remove(&source(1));
+        assert_eq!(relay.sources(), carried);
+        let again = relay.socket_for(source(1), target, &inside).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &again));
+        carried.insert(source(1));
+        assert_eq!(relay.sources(), carried);
+    }
+
+    /// A source past the bound is served, and the one association that ends
+    /// for it is the least recently used: a datagram from the source and an
+    /// answer from the target both count as use.
+    #[tokio::test]
+    async fn a_source_past_the_test_relays_bound_replaces_the_least_recently_used() {
+        use crate::wireguard::test_peer::{MAX_RELAY_ASSOCIATIONS, RelayAssociations};
+
+        let pair = pair();
+        let inside = Arc::new(pair.far.bind_udp(0).unwrap());
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        let source = relay_source;
+
+        let mut relay = RelayAssociations::new();
+        let mut sockets = Vec::new();
+        for index in 0..MAX_RELAY_ASSOCIATIONS {
+            sockets.push(
+                relay
+                    .socket_for(source(index), target, &inside)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let asked = relay.socket_for(source(0), target, &inside).await.unwrap();
+        assert!(Arc::ptr_eq(&asked, &sockets[0]));
+        let answered = pair.near.bind_udp(source(1).port()).unwrap();
+        relayed_echo(&sockets[1], &echo, &answered, b"answered").await;
+
+        let newest = source(MAX_RELAY_ASSOCIATIONS);
+        let client = pair.near.bind_udp(newest.port()).unwrap();
+        let socket = relay.socket_for(newest, target, &inside).await.unwrap();
+        relayed_echo(&socket, &echo, &client, b"newest").await;
+        let mut carried: std::collections::HashSet<_> =
+            (0..=MAX_RELAY_ASSOCIATIONS).map(source).collect();
+        carried.remove(&source(2));
+        assert_eq!(relay.sources(), carried);
+    }
+
     /// A UDP port is held by one socket at a time: a second bind there is
     /// refused, the port is free again once its socket is dropped, and a
     /// port chosen for `0` skips one a named bind holds.
@@ -3849,9 +4068,8 @@ mod link_tests {
         // Nothing of the close reaches the far side.
         pair.cuts[0].store(true, Ordering::SeqCst);
         drop(dialled);
-        // The paused clock moves only once every task is idle, so the wire
-        // has taken the FIN and dropped it; the next is a second away.
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        // The next FIN is a second away on the paused clock.
+        pair.lost_fins.acquire().await.expect("open").forget();
         pair.cuts[0].store(false, Ordering::SeqCst);
 
         pair.near.shared.with_stack(|inner| {
@@ -4396,16 +4614,11 @@ mod link_tests {
                 tokio::task::yield_now().await;
                 continue;
             }
-            // Far above any run when no timer is due; the runner bounds it.
-            let delay = [near_delay, far_delay]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(Duration::from_secs(3600));
+            let due = [near_delay, far_delay].into_iter().flatten().min();
             tokio::select! {
                 () = &mut near_woken => {}
                 () = &mut far_woken => {}
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep(due.unwrap_or_default()), if due.is_some() => {}
             }
         }
     }
@@ -4781,7 +4994,13 @@ mod link_tests {
         let (resolved, took, _) = resolve_through_a_dark_spell(None, false, budget).await;
         let error = resolved.unwrap_err();
         assert!(
-            error.to_string().contains("did not answer in time"),
+            matches!(
+                error,
+                TunnelError::Dial {
+                    cause: crate::DialCause::Name(crate::NameFault::Unanswered),
+                    ..
+                }
+            ),
             "{error}"
         );
         assert_eq!(took, budget);
@@ -4798,7 +5017,13 @@ mod link_tests {
             resolve_through_a_dark_spell(None, false, Duration::from_secs(60)).await;
         let error = resolved.unwrap_err();
         assert!(
-            error.to_string().contains("does not know this name"),
+            matches!(
+                error,
+                TunnelError::Dial {
+                    cause: crate::DialCause::Name(crate::NameFault::Unknown),
+                    ..
+                }
+            ),
             "{error}"
         );
         assert_eq!(took, Duration::from_secs(15), "{queries:?}");

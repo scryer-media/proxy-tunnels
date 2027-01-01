@@ -111,11 +111,40 @@ impl WgTcpAborter {
     }
 }
 
+/// Why a connection through the tunnel failed, carried as the I/O error's
+/// source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum TcpFault {
+    /// Reset through a [`WgTcpAborter`].
+    #[error("this tunnel connection was aborted")]
+    Aborted,
+    #[error("the tunnel stopped before this connection finished")]
+    Stopped,
+    #[error("the tunnel connection was reset before the far side finished sending")]
+    Reset,
+    #[error("this tunnel connection has been shut down")]
+    ShutDown,
+    #[error("the far side closed this tunnel connection")]
+    ClosedByPeer,
+    #[error("the tunnel connection closed before everything was sent")]
+    ClosedUnsent,
+}
+
+impl From<TcpFault> for io::Error {
+    fn from(fault: TcpFault) -> Self {
+        let kind = match fault {
+            TcpFault::Aborted | TcpFault::Stopped => io::ErrorKind::ConnectionAborted,
+            TcpFault::Reset => io::ErrorKind::ConnectionReset,
+            TcpFault::ShutDown | TcpFault::ClosedByPeer | TcpFault::ClosedUnsent => {
+                io::ErrorKind::BrokenPipe
+            }
+        };
+        Self::new(kind, fault)
+    }
+}
+
 fn aborted() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ConnectionAborted,
-        "this tunnel connection was aborted",
-    )
+    TcpFault::Aborted.into()
 }
 
 impl WgTcpStream {
@@ -230,10 +259,12 @@ impl WgTcpStream {
     /// The caller has already claimed a socket slot; on any failure the socket
     /// is removed immediately rather than retired, because a connection that
     /// never opened has nothing to flush.
+    ///
+    /// With no `timeout` it waits for as long as the far side takes.
     pub(crate) async fn connect(
         shared: Arc<StackShared>,
         remote: SocketAddr,
-        timeout: Duration,
+        timeout: Option<Duration>,
         buffers: Option<TcpBuffers>,
     ) -> Result<WgTcpStream, TunnelError> {
         let endpoint = IpEndpoint::from(remote);
@@ -265,25 +296,25 @@ impl WgTcpStream {
             shared: Arc::clone(&shared),
             handle: Some(handle),
         };
-        let established = tokio::time::timeout(
-            timeout,
-            std::future::poll_fn(|context| {
-                shared.peek_stack(|stack| {
-                    let socket = stack.sockets_mut().get_mut::<tcp::Socket>(handle);
-                    match socket.state() {
-                        // Still shaking hands.
-                        tcp::State::SynSent | tcp::State::SynReceived => {
-                            socket.register_send_waker(context.waker());
-                            Poll::Pending
-                        }
-                        // Refused, or reset before it ever opened.
-                        tcp::State::Closed | tcp::State::TimeWait => Poll::Ready(false),
-                        _ => Poll::Ready(true),
+        let opened = std::future::poll_fn(|context| {
+            shared.peek_stack(|stack| {
+                let socket = stack.sockets_mut().get_mut::<tcp::Socket>(handle);
+                match socket.state() {
+                    // Still shaking hands.
+                    tcp::State::SynSent | tcp::State::SynReceived => {
+                        socket.register_send_waker(context.waker());
+                        Poll::Pending
                     }
-                })
-            }),
-        )
-        .await;
+                    // Refused, or reset before it ever opened.
+                    tcp::State::Closed | tcp::State::TimeWait => Poll::Ready(false),
+                    _ => Poll::Ready(true),
+                }
+            })
+        });
+        let established = match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, opened).await,
+            None => Ok(opened.await),
+        };
         pending.handle = None;
 
         match established {
@@ -520,15 +551,9 @@ impl AsyncRead for WgTcpStream {
                 // timed out, or torn down with the tunnel. What arrived may be
                 // cut short, so this is never an end of stream.
                 Err(tcp::RecvError::InvalidState) => Poll::Ready(Err(if shared.is_stopped() {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "the tunnel stopped before this connection finished",
-                    )
+                    TcpFault::Stopped.into()
                 } else {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "the tunnel connection was reset before the far side finished sending",
-                    )
+                    TcpFault::Reset.into()
                 })),
             }
         }) else {
@@ -568,10 +593,7 @@ impl AsyncWrite for WgTcpStream {
             return Poll::Ready(Err(if reset {
                 aborted()
             } else {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "this tunnel connection has been shut down",
-                )
+                TcpFault::ShutDown.into()
             }));
         }
         let send_wake = &this.send_wake;
@@ -581,10 +603,7 @@ impl AsyncWrite for WgTcpStream {
                 if is_stand_in(socket) {
                     return Poll::Ready(Err(aborted()));
                 }
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "the far side closed this tunnel connection",
-                )));
+                return Poll::Ready(Err(TcpFault::ClosedByPeer.into()));
             }
             match socket.send_slice(data) {
                 Ok(0) => {
@@ -592,10 +611,9 @@ impl AsyncWrite for WgTcpStream {
                     Poll::Pending
                 }
                 Ok(written) => Poll::Ready(Ok(written)),
-                Err(tcp::SendError::InvalidState) => Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "the far side closed this tunnel connection",
-                ))),
+                Err(tcp::SendError::InvalidState) => {
+                    Poll::Ready(Err(TcpFault::ClosedByPeer.into()))
+                }
             }
         }) else {
             return Poll::Pending;
@@ -623,10 +641,7 @@ impl AsyncWrite for WgTcpStream {
             }
             if !socket.may_send() && socket.state() == tcp::State::Closed {
                 // Nothing will ever drain: the connection is gone.
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "the tunnel connection closed before everything was sent",
-                )));
+                return Poll::Ready(Err(TcpFault::ClosedUnsent.into()));
             }
             socket.register_send_waker(this.send_wake.aim(context.waker()));
             Poll::Pending

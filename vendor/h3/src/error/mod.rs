@@ -1,5 +1,6 @@
 //! This module contains the error handling logic and types for the h3 crate.
 
+mod cause;
 mod codes;
 
 #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
@@ -14,5 +15,7 @@ pub(crate) mod internal_error;
 
 mod error;
 
+pub use crate::proto::frame::SettingsError;
+pub use cause::{ErrorCause, FrameKind};
 pub use codes::Code;
 pub use error::{ConnectionError, LocalError, StreamError};

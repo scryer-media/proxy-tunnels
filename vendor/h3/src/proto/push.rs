@@ -6,7 +6,7 @@ use super::varint::VarInt;
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PushId(pub(crate) u64);
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InvalidPushId(u64);
 
 impl TryFrom<u64> for PushId {

@@ -13,6 +13,7 @@ use stream::WriteBuf;
 #[cfg(feature = "tracing")]
 use tracing::{instrument, warn};
 
+use crate::error::{ErrorCause, FrameKind};
 use crate::{
     config::Config,
     error::{
@@ -157,7 +158,7 @@ where
             //       it should be impossible to construct a config which cannot be represented as settings
             self.handle_connection_error(InternalConnectionError::new(
                 Code::H3_INTERNAL_ERROR,
-                "error when creating settings frame".to_string(),
+                ErrorCause::SettingsFrame,
             ))
         })?;
 
@@ -226,15 +227,12 @@ where
                 //# error of type H3_CLOSED_CRITICAL_STREAM.
                 .handle_connection_error(InternalConnectionError::new(
                     Code::H3_CLOSED_CRITICAL_STREAM,
-                    format!(
-                        "control stream was requested to stop sending with error code {}",
-                        err
-                    ),
+                    ErrorCause::ControlStreamStopped { code: err },
                 ))),
             Err(StreamErrorIncoming::Unknown(error)) => {
                 Err(self.handle_connection_error(InternalConnectionError::new(
                     Code::H3_CLOSED_CRITICAL_STREAM,
-                    format!("an error occurred on the control stream {}", error),
+                    ErrorCause::ControlStream(error.into()),
                 )))
             }
         }
@@ -271,10 +269,7 @@ where
                     //# error of type H3_CLOSED_CRITICAL_STREAM.
                     conn.close_raw_connection_with_h3_error(InternalConnectionError::new(
                         Code::H3_CLOSED_CRITICAL_STREAM,
-                        format!(
-                            "control stream was requested to stop sending with error code {}",
-                            err,
-                        ),
+                        ErrorCause::ControlStreamStopped { code: err },
                     )),
                 );
             }
@@ -282,7 +277,7 @@ where
                 return Err(
                     conn.close_raw_connection_with_h3_error(InternalConnectionError::new(
                         Code::H3_CLOSED_CRITICAL_STREAM,
-                        format!("an error occurred on the control stream {}", error),
+                        ErrorCause::ControlStream(error.into()),
                     )),
                 );
             }
@@ -361,15 +356,12 @@ where
                 //# error of type H3_CLOSED_CRITICAL_STREAM.
                 .handle_connection_error(InternalConnectionError::new(
                     Code::H3_CLOSED_CRITICAL_STREAM,
-                    format!(
-                        "control stream was requested to stop sending with error code {}",
-                        err
-                    ),
+                    ErrorCause::ControlStreamStopped { code: err },
                 ))),
             Err(StreamErrorIncoming::Unknown(error)) => {
                 Err(self.handle_connection_error(InternalConnectionError::new(
                     Code::H3_CLOSED_CRITICAL_STREAM,
-                    format!("an error occurred on the control stream {}", error),
+                    ErrorCause::ControlStream(error.into()),
                 )))
             }
         }
@@ -443,7 +435,7 @@ where
                     if self.control_recv.is_some() {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
-                            "got two control streams".to_string(),
+                            ErrorCause::SecondControlStream,
                         )));
                     }
                     self.control_recv = Some(s);
@@ -452,7 +444,7 @@ where
                     if let Some(_prev) = self.qpack_streams.encoder_recv.replace(enc) {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
-                            "got two encoder streams".to_string(),
+                            ErrorCause::SecondEncoderStream,
                         )));
                     }
                 }
@@ -460,7 +452,7 @@ where
                     if let Some(_prev) = self.qpack_streams.decoder_recv.replace(dec) {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
-                            "got two decoder streams".to_string(),
+                            ErrorCause::SecondDecoderStream,
                         )));
                     }
                 }
@@ -540,7 +532,7 @@ where
                 return Poll::Ready(Err(self.handle_connection_error(
                     InternalConnectionError::new(
                         Code::H3_CLOSED_CRITICAL_STREAM,
-                        format!("control stream was reset with error code {}", err),
+                        ErrorCause::ControlStreamReset { code: err },
                     ),
                 )));
             }
@@ -548,7 +540,7 @@ where
                 return Poll::Ready(Err(self.handle_connection_error(
                     InternalConnectionError::new(
                         Code::H3_CLOSED_CRITICAL_STREAM,
-                        format!("an error occurred on the control stream {}", error),
+                        ErrorCause::ControlStream(error.into()),
                     ),
                 )));
             }
@@ -559,10 +551,7 @@ where
             //# H3_FRAME_ERROR.
             {
                 return Poll::Ready(Err(self.handle_connection_error(
-                    InternalConnectionError::new(
-                        Code::H3_FRAME_ERROR,
-                        "received incomplete frame".to_string(),
-                    ),
+                    InternalConnectionError::new(Code::H3_FRAME_ERROR, ErrorCause::IncompleteFrame),
                 )));
             }
             Err(FrameStreamError::Proto(frame_error)) => {
@@ -579,7 +568,7 @@ where
                 return Poll::Ready(Err(self.handle_connection_error(
                     InternalConnectionError::new(
                         Code::H3_CLOSED_CRITICAL_STREAM,
-                        "control stream was closed".to_string(),
+                        ErrorCause::ControlStreamClosed,
                     ),
                 )));
             }
@@ -599,7 +588,7 @@ where
                     return Poll::Ready(Err(self.handle_connection_error(
                         InternalConnectionError::new(
                             Code::H3_FRAME_UNEXPECTED,
-                            "second settings frame received".to_string(),
+                            ErrorCause::SecondSettings,
                         ),
                     )));
                 }
@@ -613,7 +602,7 @@ where
                 return Poll::Ready(Err(self.handle_connection_error(
                     InternalConnectionError::new(
                         Code::H3_MISSING_SETTINGS,
-                        format!("received frame {:?} before settings", frame),
+                        ErrorCause::BeforeSettings(FrameKind::from(&frame)),
                     ),
                 )));
             }
@@ -643,7 +632,7 @@ where
                 return Poll::Ready(Err(self.handle_connection_error(
                     InternalConnectionError::new(
                         Code::H3_FRAME_UNEXPECTED,
-                        format!("received unexpected frame {:?} on control stream", frame),
+                        ErrorCause::NotOnControlStream(FrameKind::from(&frame)),
                     ),
                 )));
             }
@@ -687,10 +676,10 @@ where
                     //# received MUST be treated as a connection error of type H3_ID_ERROR.
                     return Err(self.handle_connection_error(InternalConnectionError::new(
                         Code::H3_ID_ERROR,
-                        format!(
-                            "received a GoAway ({}) greater than the former one ({})",
-                            id, prev_id
-                        ),
+                        ErrorCause::GoawayIncreased {
+                            id: id.into_inner(),
+                            previous: prev_id.into_inner(),
+                        },
                     )));
                 }
             }
@@ -855,7 +844,8 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, StreamError>> {
-        if !self.stream.has_data() {
+        // An empty DATA frame has no payload to read: the next frame follows.
+        while !self.stream.has_data() {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
                     return Poll::Ready(Err(
@@ -896,7 +886,7 @@ where
                     return Poll::Ready(Err(self.handle_connection_error_on_stream(
                         InternalConnectionError::new(
                             Code::H3_FRAME_UNEXPECTED,
-                            format!("unexpected frame: {:?}", other_frame),
+                            ErrorCause::UnexpectedFrame(FrameKind::from(&other_frame)),
                         ),
                     )));
                 }
@@ -951,7 +941,7 @@ where
                     return Poll::Ready(Err(self.handle_connection_error_on_stream(
                         InternalConnectionError::new(
                             Code::H3_FRAME_UNEXPECTED,
-                            format!("unexpected frame: {:?}", other_frame),
+                            ErrorCause::UnexpectedFrame(FrameKind::from(&other_frame)),
                         ),
                     )));
                 }
@@ -976,7 +966,7 @@ where
                     return Poll::Ready(Err(self.handle_connection_error_on_stream(
                         InternalConnectionError::new(
                             Code::H3_FRAME_UNEXPECTED,
-                            format!("unexpected frame: {:?}", trailing_frame),
+                            ErrorCause::UnexpectedFrame(FrameKind::from(&trailing_frame)),
                         ),
                     )));
                 }
@@ -1006,7 +996,7 @@ where
                     return Poll::Ready(Err(self.handle_connection_error_on_stream(
                         InternalConnectionError {
                             code: Code::QPACK_DECOMPRESSION_FAILED,
-                            message: "Failed to decode trailers".to_string(),
+                            cause: ErrorCause::DecodeTrailers,
                         },
                     )))
                 }
@@ -1018,7 +1008,7 @@ where
                     self.stop_sending(Code::H3_MESSAGE_ERROR);
                     StreamError::StreamError {
                         code: Code::H3_MESSAGE_ERROR,
-                        reason: "malformed request".to_string(),
+                        reason: ErrorCause::MalformedTrailers,
                     }
                 })?
                 .into_fields(),
@@ -1061,7 +1051,7 @@ where
             qpack::encode_stateless(&mut block, Header::trailer(trailers)).map_err(|_e| {
                 self.handle_connection_error_on_stream(InternalConnectionError {
                     code: Code::H3_INTERNAL_ERROR,
-                    message: "Failed to encode trailers".to_string(),
+                    cause: ErrorCause::EncodeTrailers,
                 })
             })?;
 

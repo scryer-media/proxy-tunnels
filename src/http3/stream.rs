@@ -15,7 +15,7 @@ use tokio::{
 
 use super::Session;
 
-const WRITE_CHUNK: usize = 64 * 1024;
+pub(super) const WRITE_CHUNK: usize = 64 * 1024;
 type ReceiveHalf = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 type SendHalf = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type Reservation = Pin<
@@ -58,11 +58,30 @@ pub(super) struct Http3Stream {
     _permit: OwnedSemaphorePermit,
 }
 
+/// Why a CONNECT stream failed, carried as the I/O error's source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum TunnelStreamFault {
+    #[error("HTTP/3 tunnel stream closed or reset")]
+    Closed,
+    #[error("trailers are not permitted in a CONNECT tunnel")]
+    Trailers,
+    #[error("HTTP/3 write side is closed")]
+    WriteClosed,
+}
+
+impl From<TunnelStreamFault> for io::Error {
+    fn from(fault: TunnelStreamFault) -> Self {
+        let kind = match fault {
+            TunnelStreamFault::Closed => io::ErrorKind::ConnectionReset,
+            TunnelStreamFault::Trailers => io::ErrorKind::InvalidData,
+            TunnelStreamFault::WriteClosed => io::ErrorKind::BrokenPipe,
+        };
+        Self::new(kind, fault)
+    }
+}
+
 fn broken() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ConnectionReset,
-        "HTTP/3 tunnel stream closed or reset",
-    )
+    TunnelStreamFault::Closed.into()
 }
 
 impl Http3Stream {
@@ -195,10 +214,7 @@ impl AsyncRead for Http3Stream {
             if self.trailers {
                 let trailers = ready!(self.receive.poll_recv_trailers(cx)).map_err(|_| broken())?;
                 if trailers.is_some() {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "trailers are not permitted in a CONNECT tunnel",
-                    )));
+                    return Poll::Ready(Err(TunnelStreamFault::Trailers.into()));
                 }
                 self.eof = true;
                 return Poll::Ready(Ok(()));
@@ -224,10 +240,7 @@ impl AsyncWrite for Http3Stream {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.finishing || self.finished {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "HTTP/3 write side is closed",
-            )));
+            return Poll::Ready(Err(TunnelStreamFault::WriteClosed.into()));
         }
         if self.acknowledgment.is_some() {
             ready!(self.poll_ack(cx, false))?;

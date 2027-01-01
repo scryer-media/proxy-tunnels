@@ -7,6 +7,7 @@ use std::{
     future::poll_fn,
     option::Option,
     result::Result,
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 
@@ -15,6 +16,7 @@ use quic::RecvStream;
 use quic::StreamId;
 use tokio::sync::mpsc;
 
+use crate::error::{ErrorCause, FrameKind};
 use crate::{
     connection::ConnectionInner,
     error::{internal_error::InternalConnectionError, Code, ConnectionError},
@@ -145,8 +147,13 @@ where
         stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
         RequestResolver {
+            // Created with the resolver, right after the stream is registered, so the
+            // registration ends on every path, including one that never sees headers.
+            request_end: Arc::new(RequestEnd {
+                request_end: self.request_end_send.clone(),
+                stream_id: stream.send_id(),
+            }),
             frame_stream: stream,
-            request_end_send: self.request_end_send.clone(),
             send_grease_frame: self.inner.send_grease_frame,
             max_field_section_size: self.max_field_section_size,
             shared: self.inner.shared.clone(),
@@ -266,7 +273,7 @@ where
                 return Poll::Ready(Err(self.inner.handle_connection_error(
                     InternalConnectionError::new(
                         Code::H3_FRAME_UNEXPECTED,
-                        format!("on server control stream: {:?}", frame),
+                        ErrorCause::NotForServer(FrameKind::from(frame)),
                     ),
                 )));
             }
@@ -305,10 +312,8 @@ where
 {
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn drop(&mut self) {
-        self.inner.close_connection(
-            Code::H3_NO_ERROR,
-            "Connection was closed by the server".to_string(),
-        );
+        self.inner
+            .close_connection(Code::H3_NO_ERROR, &ErrorCause::ClosedByServer);
     }
 }
 

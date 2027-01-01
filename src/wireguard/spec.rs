@@ -561,15 +561,39 @@ mod tests {
             .expect("valid with a preshared key");
 
         let error = validate_wireguard_keys("nonsense", &peer, None).expect_err("bad private");
-        assert!(error.to_string().starts_with("private key: "), "{error}");
+        assert!(
+            matches!(
+                error,
+                TunnelError::Configuration(crate::ConfigFault::Key {
+                    role: Some(crate::KeyRole::Private),
+                    ..
+                })
+            ),
+            "{error}"
+        );
         let error = validate_wireguard_keys(&private, "nonsense", None).expect_err("bad peer");
         assert!(
-            error.to_string().starts_with("peer public key: "),
+            matches!(
+                error,
+                TunnelError::Configuration(crate::ConfigFault::Key {
+                    role: Some(crate::KeyRole::Peer),
+                    ..
+                })
+            ),
             "{error}"
         );
         let error =
             validate_wireguard_keys(&private, &peer, Some("nonsense")).expect_err("bad preshared");
-        assert!(error.to_string().starts_with("preshared key: "), "{error}");
+        assert!(
+            matches!(
+                error,
+                TunnelError::Configuration(crate::ConfigFault::Key {
+                    role: Some(crate::KeyRole::Preshared),
+                    ..
+                })
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -577,30 +601,54 @@ mod tests {
         let private = BASE64_STANDARD.encode(key(1));
         let own_public = public_key_of(&key(1));
         let error = validate_wireguard_keys(&private, &own_public, None).expect_err("same key");
-        assert!(error.to_string().contains("own public key"), "{error}");
+        assert_eq!(
+            error,
+            TunnelError::Configuration(crate::ConfigFault::PeerIsSelf)
+        );
 
         let mut spec = spec();
         spec.peer_public_key = parse_key(&own_public).expect("own public key");
         let error = spec.validate().expect_err("same key");
-        assert!(error.to_string().contains("own public key"), "{error}");
+        assert_eq!(
+            error,
+            TunnelError::Configuration(crate::ConfigFault::PeerIsSelf)
+        );
     }
 
     #[test]
     fn validation_names_every_missing_piece() {
-        type InvalidSpecCase = (fn(&mut WireGuardSpec), &'static str);
+        use crate::ConfigFault;
+
+        type InvalidSpecCase = (fn(&mut WireGuardSpec), ConfigFault);
         let cases: Vec<InvalidSpecCase> = vec![
-            (|spec| spec.endpoint_host = String::new(), "endpoint host"),
-            (|spec| spec.endpoint_port = 0, "endpoint port"),
-            (|spec| spec.addresses.clear(), "interface address"),
-            (|spec| spec.mtu = 500, "MTU"),
-            (|spec| spec.private_key = [0u8; 32], "private key"),
-            (|spec| spec.peer_public_key = [0u8; 32], "peer public key"),
+            (
+                |spec| spec.endpoint_host = String::new(),
+                ConfigFault::NoEndpointHost,
+            ),
+            (|spec| spec.endpoint_port = 0, ConfigFault::NoEndpointPort),
+            (|spec| spec.addresses.clear(), ConfigFault::NoAddress),
+            (
+                |spec| spec.mtu = 500,
+                ConfigFault::Mtu {
+                    mtu: 500,
+                    min: MIN_WIREGUARD_MTU,
+                    max: MAX_WIREGUARD_MTU,
+                },
+            ),
+            (
+                |spec| spec.private_key = [0u8; 32],
+                ConfigFault::NoPrivateKey,
+            ),
+            (
+                |spec| spec.peer_public_key = [0u8; 32],
+                ConfigFault::NoPeerKey,
+            ),
         ];
         for (break_it, expected) in cases {
             let mut spec = spec();
             break_it(&mut spec);
-            let error = spec.validate().expect_err(expected);
-            assert!(error.to_string().contains(expected), "{error}");
+            let error = spec.validate().expect_err("a missing piece is refused");
+            assert_eq!(error, TunnelError::Configuration(expected));
         }
         spec().validate().expect("a complete spec validates");
     }

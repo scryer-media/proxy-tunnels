@@ -12,6 +12,7 @@ use crate::{
 };
 
 use super::{
+    cause::ErrorCause,
     codes::Code,
     internal_error::{ErrorOrigin, InternalConnectionError},
     ConnectionError, LocalError, StreamError,
@@ -42,10 +43,10 @@ where
     fn close_if_needed(&mut self, error: ErrorOrigin) -> ErrorOrigin {
         match error {
             ErrorOrigin::Internal(ref internal_error) => {
-                self.close_connection(internal_error.code, internal_error.message.clone())
+                self.close_connection(internal_error.code, &internal_error.cause)
             }
-            ErrorOrigin::Quic(ConnectionErrorIncoming::InternalError(ref reason)) => {
-                self.close_connection(Code::H3_INTERNAL_ERROR, reason.clone())
+            ErrorOrigin::Quic(ConnectionErrorIncoming::InternalError(fault)) => {
+                self.close_connection(Code::H3_INTERNAL_ERROR, &ErrorCause::Transport(fault))
             }
 
             // All other path do not need to close the connection
@@ -85,8 +86,8 @@ where
     }
 
     /// Close the connection
-    pub fn close_connection(&mut self, code: Code, reason: String) -> () {
-        self.conn.close(code, reason.as_bytes())
+    pub fn close_connection(&mut self, code: Code, cause: &ErrorCause) -> () {
+        self.conn.close(code, cause.to_string().as_bytes())
     }
 }
 
@@ -96,7 +97,7 @@ fn convert_to_connection_error(error: ErrorOrigin) -> ConnectionError {
         ErrorOrigin::Internal(internal_error) => ConnectionError::Local {
             error: LocalError::Application {
                 code: internal_error.code,
-                reason: internal_error.message,
+                reason: internal_error.cause,
             },
         },
         ErrorOrigin::Quic(ConnectionErrorIncoming::Timeout) => ConnectionError::Timeout,
@@ -145,12 +146,12 @@ pub(crate) trait CloseRawQuicConnection<B: Buf>: quic::Connection<B> {
     fn handle_quic_error_raw(&mut self, error: ConnectionErrorIncoming) -> ConnectionError {
         match error {
             ConnectionErrorIncoming::Timeout => ConnectionError::Timeout,
-            ConnectionErrorIncoming::InternalError(reason) => {
+            ConnectionErrorIncoming::InternalError(fault) => {
                 let local_error = LocalError::Application {
                     code: Code::H3_INTERNAL_ERROR,
-                    reason: reason.to_string(),
+                    reason: ErrorCause::Transport(fault),
                 };
-                self.close(Code::H3_INTERNAL_ERROR, reason.as_bytes());
+                self.close(Code::H3_INTERNAL_ERROR, fault.to_string().as_bytes());
                 let conn_error = ConnectionError::Local { error: local_error };
                 conn_error
             }
@@ -166,7 +167,10 @@ pub(crate) trait CloseRawQuicConnection<B: Buf>: quic::Connection<B> {
         let error = ConnectionError::Local {
             error: internal_error.clone().into(),
         };
-        self.close(internal_error.code, internal_error.message.as_bytes());
+        self.close(
+            internal_error.code,
+            internal_error.cause.to_string().as_bytes(),
+        );
         error
     }
 }
@@ -198,12 +202,9 @@ where
             FrameStreamError::Proto(frame_error) => self.handle_connection_error_on_stream(
                 InternalConnectionError::got_frame_error(frame_error).into(),
             ),
-            FrameStreamError::UnexpectedEnd => {
-                self.handle_connection_error_on_stream(InternalConnectionError::new(
-                    Code::H3_FRAME_ERROR,
-                    "received incomplete frame".to_string(),
-                ))
-            }
+            FrameStreamError::UnexpectedEnd => self.handle_connection_error_on_stream(
+                InternalConnectionError::new(Code::H3_FRAME_ERROR, ErrorCause::IncompleteFrame),
+            ),
         }
     }
 }

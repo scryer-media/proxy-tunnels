@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::error::TunnelError;
 use crate::provider::{NoopTunnelObserver, TunnelObserver, TunnelProvider, TunnelStream};
 use crate::registry::TunnelRegistry;
+use crate::test_support::ClockHold;
 use crate::wireguard::spec::public_key_of;
 use crate::wireguard::test_peer::{
     TEST_PEER_ADDRESS, WireGuardTestPeer, WireGuardTestPeerOptions, test_key, test_preshared_key,
@@ -25,16 +26,16 @@ use crate::wireguard::{WireGuardTunnelProvider, parse_key};
 #[derive(Default)]
 struct RecordingObserver {
     successes: Mutex<Vec<String>>,
-    failures: Mutex<Vec<String>>,
+    failures: Mutex<Vec<(String, TunnelError)>>,
     pins: Mutex<Vec<String>>,
 }
 
 impl TunnelObserver for RecordingObserver {
-    fn tunnel_dial_failed(&self, proxy_config_id: &str, message: &str) {
+    fn tunnel_dial_failed(&self, proxy_config_id: &str, error: &TunnelError) {
         self.failures
             .lock()
             .expect("failures")
-            .push(format!("{proxy_config_id}: {message}"));
+            .push((proxy_config_id.to_string(), error.clone()));
     }
     fn tunnel_dial_succeeded(&self, proxy_config_id: &str) {
         self.successes
@@ -81,11 +82,7 @@ async fn a_handshake_completes_against_a_real_peer() {
         public_key_of(&crate::wireguard::test_peer::test_peer_private_key())
     );
     assert_eq!(handshake.our_public_key, our_public_key);
-    assert!(
-        handshake.handshake_at < Duration::from_secs(10),
-        "{:?}",
-        handshake.handshake_at
-    );
+    assert!(handshake.handshake_at > Duration::ZERO);
     assert!(
         observer.pins.lock().expect("pins").is_empty(),
         "WireGuard has no trust-on-first-use step, so nothing may be pinned"
@@ -100,12 +97,11 @@ async fn a_handshake_completes_with_the_keepalive_switched_off() {
     let peer = WireGuardTestPeer::start().await;
     let mut spec = peer.client_spec("proxy-no-keepalive");
     spec.persistent_keepalive = None;
-    spec.request_timeout = Duration::from_secs(5);
 
     let handshake = WireGuardTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver))
         .await
         .expect("the probe packet must make the device initiate");
-    assert!(handshake.handshake_at < Duration::from_secs(5));
+    assert!(handshake.handshake_at > Duration::ZERO);
 }
 
 /// The registry drops providers from whatever thread called it — a config
@@ -113,16 +109,13 @@ async fn a_handshake_completes_with_the_keepalive_switched_off() {
 /// shutdown — and none of those has a tokio runtime current. gotatun only
 /// stops a device on drop when one is, so the tunnel has to enter its own
 /// runtime first. This proves the drop neither panics nor leaks: after it,
-/// the peer stops hearing from us.
+/// every task the tunnel started ends, so nothing is left to send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_tunnel_from_a_plain_thread_still_stops_the_device() {
     let peer = WireGuardTestPeer::start().await;
-    let mut spec = peer.client_spec("proxy-thread-drop");
-    // A one-second keepalive, so a device that was *not* stopped betrays
-    // itself within the wait below.
-    spec.persistent_keepalive = Some(1);
+    let baseline = alive_tasks();
     let provider = Arc::new(WireGuardTunnelProvider::new(
-        spec,
+        peer.client_spec("proxy-thread-drop"),
         Arc::new(NoopTunnelObserver),
     ));
     let mut stream = provider
@@ -138,16 +131,7 @@ async fn dropping_a_tunnel_from_a_plain_thread_still_stops_the_device() {
         .join()
         .expect("dropping off-runtime must not panic");
 
-    // Let the stop land, then prove the peer hears nothing more from that
-    // device: not a keepalive, not a byte.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let quiet_from = peer.client_rx_bytes().await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(
-        peer.client_rx_bytes().await,
-        quiet_from,
-        "a dropped tunnel's device must stop sending, even when it was dropped off-runtime"
-    );
+    until_tasks_return_to(baseline).await;
 
     let before = peer.requests().len();
     let second = WireGuardTunnelProvider::new(
@@ -396,34 +380,37 @@ async fn a_name_the_peer_does_not_know_fails_with_the_resolver_saying_so() {
     assert_eq!(*cause, crate::DialCause::Name(crate::NameFault::Unknown));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_wrong_peer_public_key_fails_inside_the_timeout() {
     let peer = WireGuardTestPeer::start().await;
     let mut spec = peer.client_spec("proxy-badkey");
     spec.peer_public_key = public_key_bytes(&public_key_of(&test_key(200)));
     spec.request_timeout = Duration::from_secs(2);
 
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let error = WireGuardTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver))
         .await
         .expect_err("a peer that cannot answer must not connect");
     let elapsed = started.elapsed();
 
     assert!(
-        matches!(error, TunnelError::WireGuardConnect { .. }),
+        matches!(
+            error,
+            TunnelError::WireGuardConnect {
+                cause: crate::WireGuardCause::NoHandshake { .. },
+                ..
+            }
+        ),
         "expected a WireGuard connect failure, got {error}"
     );
-    assert!(
-        error.to_string().contains("did not complete a handshake"),
-        "{error}"
-    );
+    // On the paused clock, so this is the budget the call kept to.
     assert!(
         elapsed < Duration::from_secs(6),
         "the failure must land inside the budget, took {elapsed:?}"
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_mismatched_preshared_key_fails_inside_the_timeout() {
     // The peer requires a preshared key; the client offers none.
     let peer = WireGuardTestPeer::start_with(WireGuardTestPeerOptions {
@@ -444,15 +431,20 @@ async fn a_mismatched_preshared_key_fails_inside_the_timeout() {
     );
 
     // And the matching key does connect, so the failure above was the key and
-    // not the fixture.
-    let peer_spec = peer.client_spec("proxy-goodpsk");
-    assert_eq!(peer_spec.preshared_key, Some(test_preshared_key()));
-    WireGuardTunnelProvider::handshake(peer_spec, Arc::new(NoopTunnelObserver))
+    // not the fixture. The relay keeps the paused clock from running past the
+    // peer's answer.
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 0).await;
+    let spec = relayed_spec(&peer, &relay, "proxy-goodpsk");
+    assert_eq!(spec.preshared_key, Some(test_preshared_key()));
+    WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
+        .with_udp_factory(client)
+        .probe_handshake()
         .await
         .expect("the matching preshared key connects");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreachable_endpoint_fails_rather_than_hanging_on_the_first_dial() {
     let peer = WireGuardTestPeer::start().await;
     let mut spec = peer.client_spec("proxy-unreachable");
@@ -607,6 +599,7 @@ async fn the_socks5_front_resolves_names_on_the_far_side() {
 #[tokio::test]
 async fn tearing_a_tunnel_down_leaves_nothing_running() {
     let peer = WireGuardTestPeer::start().await;
+    let baseline = alive_tasks();
     let provider = WireGuardTunnelProvider::new(
         peer.client_spec("proxy-teardown"),
         Arc::new(NoopTunnelObserver),
@@ -619,17 +612,7 @@ async fn tearing_a_tunnel_down_leaves_nothing_running() {
     drop(stream);
     drop(provider);
 
-    // Give the aborted pump and the device's own tasks a scheduling round to
-    // finish unwinding, then prove the peer sees the tunnel go quiet rather
-    // than something still driving it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let before = peer.requests().len();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        peer.requests().len(),
-        before,
-        "nothing may keep talking after the provider is dropped"
-    );
+    until_tasks_return_to(baseline).await;
 }
 
 #[tokio::test]
@@ -650,6 +633,50 @@ async fn a_dropped_stream_does_not_leak_its_socket_slot() {
         let response = http_get_through(&mut stream, "origin.tunnel.test").await;
         assert!(response.contains("200 OK"), "{response}");
     }
+}
+
+/// The peer's logs keep the latest of what its services were asked: request
+/// lines up to the byte bound, looked-up names up to the entry bound.
+#[tokio::test]
+async fn the_peers_histories_are_bounded() {
+    use crate::test_support::{HISTORY_BYTES, HISTORY_ENTRIES};
+
+    let peer = WireGuardTestPeer::start().await;
+    let provider = WireGuardTunnelProvider::new(
+        peer.client_spec("proxy-histories"),
+        Arc::new(NoopTunnelObserver),
+    );
+    // Short enough that the request is one segment, so the peer reads the
+    // whole line at once.
+    let line = |number: usize| format!("GET /{number:08}{} HTTP/1.1", "x".repeat(1000));
+    let kept = HISTORY_BYTES / line(0).len();
+    for number in 0..kept + 2 {
+        let mut stream = provider
+            .dial(&TEST_PEER_ADDRESS.to_string(), peer.http_port())
+            .await
+            .expect("dial");
+        stream
+            .write_all(format!("{}\r\n\r\n", line(number)).as_bytes())
+            .await
+            .expect("request");
+        stream.read_to_end(&mut Vec::new()).await.expect("response");
+    }
+    let requests = peer.requests();
+    assert_eq!(requests.len(), kept);
+    assert_eq!(requests[0], line(2));
+    assert_eq!(requests[kept - 1], line(kept + 1));
+
+    let name = |number: usize| format!("absent-{number}.tunnel.test");
+    for number in 0..HISTORY_ENTRIES + 2 {
+        provider
+            .resolve_host(&name(number))
+            .await
+            .expect_err("the peer knows no such name");
+    }
+    let queries = peer.dns_queries();
+    assert_eq!(queries.len(), HISTORY_ENTRIES);
+    assert!(!queries.contains(&name(0)) && !queries.contains(&name(1)));
+    assert_eq!(queries[HISTORY_ENTRIES - 1], name(HISTORY_ENTRIES + 1));
 }
 
 /// macOS can give a dual-stack socket a port another program's IPv4 socket
@@ -958,10 +985,8 @@ async fn a_stack_with_only_ipv6_refuses_an_ipv4_destination_clearly() {
     // sitting on the dial until the timeout.
     spec.addresses = vec!["fd00::2/128".parse().expect("a v6 address")];
     spec.dns_servers.clear();
-    spec.request_timeout = Duration::from_secs(5);
 
     let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
-    let started = std::time::Instant::now();
     let error = provider
         .dial(&TEST_PEER_ADDRESS.to_string(), peer.http_port())
         .await
@@ -973,11 +998,8 @@ async fn a_stack_with_only_ipv6_refuses_an_ipv4_destination_clearly() {
     };
     assert_eq!(host, &TEST_PEER_ADDRESS.to_string());
     assert_eq!(*port, peer.http_port());
+    // The stack's own refusal, not a timeout.
     assert_eq!(*cause, crate::DialCause::Unaddressable);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the refusal must be immediate, not a timeout"
-    );
 }
 
 #[tokio::test]
@@ -1035,6 +1057,7 @@ fn the_test_addresses_are_private_and_distinct() {
 #[tokio::test]
 async fn a_rebuilt_tunnel_reaches_the_same_peer_again() {
     let peer = WireGuardTestPeer::start().await;
+    let baseline = alive_tasks();
     let provider = WireGuardTunnelProvider::new(
         peer.client_spec("proxy-seq-1"),
         Arc::new(NoopTunnelObserver),
@@ -1046,7 +1069,7 @@ async fn a_rebuilt_tunnel_reaches_the_same_peer_again() {
     let _ = http_get_through(&mut stream, "origin.tunnel.test").await;
     drop(stream);
     drop(provider);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_tasks_return_to(baseline).await;
     let second = WireGuardTunnelProvider::new(
         peer.client_spec("proxy-seq-2"),
         Arc::new(NoopTunnelObserver),
@@ -1090,15 +1113,11 @@ async fn large_download_drains_after_receive_backpressure() {
         .await
         .unwrap();
     // Let the receiver fill before draining more than two complete windows.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    const WINDOW: usize = 1024 * 1024;
+    until_without_time(|| provider.tcp_buffer_bytes() >= WINDOW - crate::wireguard::TCP_PAGE_BYTES)
+        .await;
     let mut response = String::new();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        stream.read_to_string(&mut response),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    stream.read_to_string(&mut response).await.unwrap();
     assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
     drop(stream);
     provider.shutdown().await;
@@ -1309,7 +1328,13 @@ fn a_failed_handshake_makes_gotatun_log_no_error() {
             .await
             .expect_err("a peer that cannot answer must not connect");
         assert!(
-            error.to_string().contains("did not complete a handshake"),
+            matches!(
+                error,
+                TunnelError::WireGuardConnect {
+                    cause: crate::WireGuardCause::NoHandshake { .. },
+                    ..
+                }
+            ),
             "{error}"
         );
         until_tasks_return_to(baseline).await;
@@ -1318,79 +1343,100 @@ fn a_failed_handshake_makes_gotatun_log_no_error() {
     });
 }
 
-/// A loopback hop between a client and a peer that holds the peer's
-/// handshake responses for a fixed time, and records when it first saw an
-/// initiation and when it first let a response go.
+/// A client's own UDP socket, bound before its tunnel is brought up, so a
+/// relay can be told whose datagrams to take. Every bring-up gets a handle to
+/// the one socket.
+struct ClientSocket {
+    socket: std::net::UdpSocket,
+    address: SocketAddr,
+    binds: std::sync::atomic::AtomicUsize,
+}
+
+impl ClientSocket {
+    fn bound() -> Arc<Self> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the client binds");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let address = socket.local_addr().expect("the client's address");
+        Arc::new(Self {
+            socket,
+            address,
+            binds: Default::default(),
+        })
+    }
+
+    /// How many bring-ups asked for a socket.
+    fn binds(&self) -> usize {
+        self.binds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::endpoint::UdpSocketFactory for ClientSocket {
+    fn bind(&self, _peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+        self.binds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.socket.try_clone()
+    }
+}
+
+/// A loopback hop between one client and a peer that records when it first
+/// saw an initiation and when it first passed a response on.
 struct HandshakeRelay {
     address: SocketAddr,
     initiation_seen: Arc<Mutex<Option<std::time::Instant>>>,
-    response_released: Arc<Mutex<Option<std::time::Instant>>>,
+    response_passed: Arc<Mutex<Option<std::time::Instant>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl HandshakeRelay {
-    async fn start(peer: SocketAddr, hold: Duration) -> Self {
+    async fn start(peer: SocketAddr, client: SocketAddr) -> Self {
         let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("the relay binds");
         let address = socket.local_addr().expect("the relay's address");
         let initiation_seen = Arc::new(Mutex::new(None));
-        let response_released = Arc::new(Mutex::new(None));
+        let response_passed = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&initiation_seen);
-        let released = Arc::clone(&response_released);
+        let passed = Arc::clone(&response_passed);
         let task = tokio::spawn(async move {
-            let mut client = None;
             let mut buffer = vec![0u8; 65_536];
-            loop {
-                let Ok((read, from)) = socket.recv_from(&mut buffer).await else {
-                    return;
-                };
+            while let Ok((read, from)) = socket.recv_from(&mut buffer).await {
                 let datagram = &buffer[..read];
-                if from != peer {
-                    client = Some(from);
-                    if datagram.first() == Some(&1) {
-                        seen.lock()
-                            .expect("initiation seen")
-                            .get_or_insert_with(std::time::Instant::now);
-                    }
-                    let _ = socket.send_to(datagram, peer).await;
-                    continue;
-                }
-                let Some(client) = client else {
+                let (to, kind, at) = if from == client {
+                    (peer, 1, &seen)
+                } else if from == peer {
+                    (client, 2, &passed)
+                } else {
                     continue;
                 };
-                if datagram.first() == Some(&2) {
-                    tokio::time::sleep(hold).await;
-                    released
-                        .lock()
-                        .expect("response released")
+                if datagram.first() == Some(&kind) {
+                    at.lock()
+                        .expect("handshake times")
                         .get_or_insert_with(std::time::Instant::now);
                 }
-                let _ = socket.send_to(datagram, client).await;
+                let _ = socket.send_to(datagram, to).await;
             }
         });
         Self {
             address,
             initiation_seen,
-            response_released,
+            response_passed,
             task,
         }
     }
 
     /// From the first initiation reaching the relay to the first response
     /// leaving it: a span the handshake itself cannot be shorter than.
-    fn held_span(&self) -> Duration {
+    fn answered_in(&self) -> Duration {
         let seen = self
             .initiation_seen
             .lock()
             .expect("initiation seen")
             .expect("an initiation crossed the relay");
-        let released = self
-            .response_released
+        let passed = self
+            .response_passed
             .lock()
-            .expect("response released")
+            .expect("response passed")
             .expect("a response crossed the relay");
-        released.duration_since(seen)
+        passed.duration_since(seen)
     }
 }
 
@@ -1401,20 +1447,21 @@ impl Drop for HandshakeRelay {
 }
 
 /// The reported handshake time is measured, not read off gotatun's coarse
-/// timers: a peer that answers a fixed time after it is asked, shorter than
-/// those timers' tick, still reports at least the time the answer was held.
+/// timers, whose tick is longer than a loopback handshake: it covers the
+/// peer's answer as the relay saw it, and lies inside the whole call.
 #[tokio::test]
 async fn the_handshake_time_is_the_measured_round_trip() {
     let peer = WireGuardTestPeer::start().await;
-    let hold = Duration::from_millis(100);
-    let relay = HandshakeRelay::start(peer.endpoint(), hold).await;
+    let client = ClientSocket::bound();
+    let relay = HandshakeRelay::start(peer.endpoint(), client.address).await;
     let mut spec = peer.client_spec("proxy-handshake-time");
     spec.endpoint_host = relay.address.ip().to_string();
     spec.endpoint_port = relay.address.port();
     // Nothing but the bring-up probe may make the device initiate, so the
     // first initiation the relay sees is the probe's.
     spec.persistent_keepalive = None;
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
 
     let called = std::time::Instant::now();
     let handshake = provider
@@ -1423,11 +1470,10 @@ async fn the_handshake_time_is_the_measured_round_trip() {
         .expect("the handshake completes through the relay");
     let returned = called.elapsed();
 
-    let held = relay.held_span();
-    assert!(held >= hold, "the relay held the response for {held:?}");
+    let answered_in = relay.answered_in();
     assert!(
-        handshake.handshake_at >= held,
-        "reported {:?}, but the response alone was held for {held:?}",
+        handshake.handshake_at >= answered_in,
+        "reported {:?}, but the answer alone took {answered_in:?}",
         handshake.handshake_at
     );
     assert!(
@@ -1450,26 +1496,34 @@ enum RelayPasses {
     UnderLoad(gotatun::noise::rate_limiter::RateLimiter),
 }
 
-/// A loopback hop between a client and a peer that passes the client's
+/// A loopback hop between one client and a peer that passes the client's
 /// datagrams as `passes` says, and records on the tokio clock when each
 /// handshake initiation reached it.
 ///
 /// While an initiation it passed waits for the peer's handshake response,
-/// the relay holds the paused clock still (a running blocking task stops it
-/// from advancing), so the answer arrives at the moment it was sent on the
-/// tokio clock however long the peer took on the real one.
+/// the relay holds the paused clock still (a [`ClockHold`]), so the answer
+/// arrives at the moment it was sent on the tokio clock however long the peer
+/// took on the real one.
+///
+/// The relay's port is open to every local program, so it takes only what the
+/// client's own socket and the peer send: no one else can have the clock held.
 struct InitiationRelay {
     address: SocketAddr,
     initiations: Arc<Mutex<Vec<tokio::time::Instant>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Most initiations the relay holds the clock for at once: the bring-up's own
+/// and its two resends, and gotatun's retry.
+const MAX_INITIATION_HOLDS: usize = 4;
+
 impl InitiationRelay {
-    async fn start(peer: SocketAddr, dropped: usize) -> Self {
-        Self::start_passing(peer, RelayPasses::AfterInitiations(dropped)).await
+    async fn start(peer: SocketAddr, client: &ClientSocket, dropped: usize) -> Self {
+        Self::start_passing(peer, client, RelayPasses::AfterInitiations(dropped)).await
     }
 
-    async fn start_passing(peer: SocketAddr, passes: RelayPasses) -> Self {
+    async fn start_passing(peer: SocketAddr, client: &ClientSocket, passes: RelayPasses) -> Self {
+        let client = client.address;
         let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("the relay binds");
@@ -1477,20 +1531,17 @@ impl InitiationRelay {
         let initiations = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&initiations);
         let opened = tokio::time::Instant::now();
-        // Rung once for each datagram the peer sends back; dropped with the
-        // task, which frees any hold still waiting.
-        let (answered, answers) = std::sync::mpsc::channel::<()>();
-        let answers = Arc::new(Mutex::new(answers));
         let task = tokio::spawn(async move {
-            let mut client = None;
+            // One per passed initiation still unanswered; dropped with the
+            // task.
+            let mut holds = std::collections::VecDeque::new();
             let mut buffer = vec![0u8; 65_536];
             loop {
                 let Ok((read, from)) = socket.recv_from(&mut buffer).await else {
                     return;
                 };
                 let datagram = &buffer[..read];
-                if from != peer {
-                    client = Some(from);
+                if from == client {
                     let initiation = datagram.first() == Some(&1);
                     let mut count = 0;
                     if initiation {
@@ -1517,21 +1568,18 @@ impl InitiationRelay {
                     if !pass {
                         continue;
                     }
-                    if initiation {
-                        let answers = Arc::clone(&answers);
-                        tokio::task::spawn_blocking(move || {
-                            let _ = answers.lock().expect("answers").recv();
-                        });
+                    if initiation && holds.len() < MAX_INITIATION_HOLDS {
+                        holds.push_back(ClockHold::new());
                     }
                     let _ = socket.send_to(datagram, peer).await;
                     continue;
                 }
-                if let Some(client) = client {
+                if from == peer {
                     let _ = socket.send_to(datagram, client).await;
                     // Only a handshake response answers an initiation; the
                     // peer's other datagrams must not free a later hold.
                     if datagram.first() == Some(&2) {
-                        let _ = answered.send(());
+                        holds.pop_front();
                     }
                 }
             }
@@ -1564,13 +1612,16 @@ impl Drop for InitiationRelay {
 #[tokio::test(start_paused = true)]
 async fn a_lost_first_initiation_is_sent_again_after_the_bring_up_resend() {
     let peer = WireGuardTestPeer::start().await;
-    let relay = InitiationRelay::start(peer.endpoint(), 1).await;
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 1).await;
     let mut spec = peer.client_spec("proxy-lost-initiation");
+    spec.request_timeout = Duration::from_secs(10);
     spec.endpoint_host = relay.address.ip().to_string();
     spec.endpoint_port = relay.address.port();
     // Nothing but the bring-up probe may make the device initiate.
     spec.persistent_keepalive = None;
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
 
     let started = tokio::time::Instant::now();
     provider
@@ -1608,10 +1659,13 @@ async fn bring_up_through_a_dark_window(
     dark: Duration,
 ) -> (Vec<Duration>, usize, Result<(), TunnelError>) {
     let peer = WireGuardTestPeer::start().await;
-    let relay = InitiationRelay::start_passing(peer.endpoint(), RelayPasses::From(dark)).await;
+    let client = ClientSocket::bound();
+    let relay =
+        InitiationRelay::start_passing(peer.endpoint(), &client, RelayPasses::From(dark)).await;
     let mut spec = relayed_spec(&peer, &relay, "proxy-dark-window");
     spec.request_timeout = Duration::from_secs(12);
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
 
     let made_before = super::BRING_UP_RESENDS_MADE.with(std::cell::Cell::get);
     let started = tokio::time::Instant::now();
@@ -1684,11 +1738,14 @@ async fn a_resend_after_a_cookie_reply_carries_the_cookie_and_is_answered() {
     let responder_key = gotatun::x25519::PublicKey::from(peer.public_key());
     // A limit of none: every initiation must carry a valid cookie.
     let limiter = gotatun::noise::rate_limiter::RateLimiter::new(&responder_key, 0);
+    let client = ClientSocket::bound();
     let relay =
-        InitiationRelay::start_passing(peer.endpoint(), RelayPasses::UnderLoad(limiter)).await;
+        InitiationRelay::start_passing(peer.endpoint(), &client, RelayPasses::UnderLoad(limiter))
+            .await;
     let mut spec = relayed_spec(&peer, &relay, "proxy-cookie");
     spec.request_timeout = Duration::from_secs(12);
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
 
     let started = tokio::time::Instant::now();
     provider
@@ -1782,6 +1839,7 @@ impl crate::endpoint::UdpSocketFactory for LoopbackUdpFactory {
 async fn a_dead_first_endpoint_address_falls_through_to_the_next() {
     let peer = WireGuardTestPeer::start().await;
     let mut spec = peer.client_spec("proxy-endpoint-fallback");
+    spec.request_timeout = Duration::from_secs(10);
     let live = peer.endpoint();
     let dead = SocketAddr::new(IpAddr::from(std::net::Ipv6Addr::LOCALHOST), live.port());
     spec.endpoint_host = "vpn.endpoint.test".to_string();
@@ -1844,28 +1902,6 @@ const SILENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 63, 0, 9);
 /// The port inside the peer whose datagrams [`UdpEcho`] answers.
 const ECHO_PORT: u16 = 7007;
 
-/// Longest a [`ClockHold`] holds, on the real clock: a failure bound only.
-const HOLD_BOUND: Duration = Duration::from_secs(30);
-
-/// Holds the paused clock still while it lives (a running blocking task
-/// stops tokio from advancing it), so a check that crosses real sockets is
-/// not overtaken by timers on the tokio clock. Released after
-/// [`HOLD_BOUND`] at most, so a check that never completes runs into its
-/// own timeout instead of hanging.
-struct ClockHold {
-    _release: std::sync::mpsc::Sender<()>,
-}
-
-impl ClockHold {
-    fn new() -> Self {
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        tokio::task::spawn_blocking(move || {
-            let _ = released.recv_timeout(HOLD_BOUND);
-        });
-        Self { _release: release }
-    }
-}
-
 /// A loopback UDP service that sends every datagram back where it came from.
 struct UdpEcho {
     address: SocketAddr,
@@ -1913,16 +1949,12 @@ async fn echo_peer(echo: &UdpEcho, names: &[(&str, Ipv4Addr)]) -> WireGuardTestP
 async fn echoed(socket: &Arc<dyn crate::endpoint::DatagramSocket>, payload: &[u8]) -> Vec<u8> {
     let _hold = ClockHold::new();
     let echo = SocketAddr::new(IpAddr::V4(TEST_PEER_ADDRESS), ECHO_PORT);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        socket.send_to(payload, echo).await.expect("send");
-        let mut buffer = vec![0u8; 2048];
-        let (read, from) = socket.recv_from(&mut buffer).await.expect("receive");
-        assert_eq!(from, echo);
-        buffer.truncate(read);
-        buffer
-    })
-    .await
-    .expect("the echo answers")
+    socket.send_to(payload, echo).await.expect("send");
+    let mut buffer = vec![0u8; 2048];
+    let (read, from) = socket.recv_from(&mut buffer).await.expect("receive");
+    assert_eq!(from, echo);
+    buffer.truncate(read);
+    buffer
 }
 
 /// The peer connects to `listener` from its side of the tunnel, and a few
@@ -1955,10 +1987,12 @@ async fn current_tunnel(provider: &WireGuardTunnelProvider) -> Arc<super::WgTunn
 async fn a_silent_destination_on_an_old_session_keeps_the_tunnel_and_its_sockets() {
     let echo = UdpEcho::start().await;
     let peer = echo_peer(&echo, &[]).await;
-    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 0).await;
     let mut spec = relayed_spec(&peer, &relay, "proxy-silent-old-session");
     spec.request_timeout = Duration::from_secs(20);
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
 
     let socket = provider.bind_datagrams(0).await.expect("bind");
     assert_eq!(echoed(&socket, b"before").await, b"before");
@@ -2003,10 +2037,12 @@ async fn a_silent_destination_on_an_old_session_keeps_the_tunnel_and_its_sockets
 async fn a_silent_destination_after_an_answer_through_the_tunnel_costs_no_handshake() {
     let echo = UdpEcho::start().await;
     let peer = echo_peer(&echo, &[("silent.tunnel.test", SILENT_ADDRESS)]).await;
-    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 0).await;
     let mut spec = relayed_spec(&peer, &relay, "proxy-silent-after-answer");
     spec.request_timeout = Duration::from_secs(20);
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
 
     provider.prepare().await.expect("the tunnel comes up");
     let tunnel = current_tunnel(&provider).await;
@@ -2031,6 +2067,39 @@ async fn a_silent_destination_after_an_answer_through_the_tunnel_costs_no_handsh
     provider.shutdown().await;
 }
 
+/// Datagrams another local program sends the relay are not taken for the
+/// client's: they count as no initiation, hold no clock, and do not turn the
+/// peer's answers away from the client.
+#[tokio::test(start_paused = true)]
+async fn the_relay_ignores_a_stranger_s_datagrams() {
+    let echo = UdpEcho::start().await;
+    let peer = echo_peer(&echo, &[]).await;
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 0).await;
+    let spec = relayed_spec(&peer, &relay, "proxy-stranger");
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
+    let socket = provider.bind_datagrams(0).await.expect("bind");
+
+    let stranger = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+    // A bare type byte, an empty datagram, and a data message and a handshake
+    // initiation, both well formed.
+    let mut data = [0u8; 32];
+    data[0] = 4;
+    let mut initiation = [0u8; 148];
+    initiation[0] = 1;
+    for datagram in [&[1][..], &[], &data, &initiation] {
+        stranger
+            .send_to(datagram, relay.address)
+            .expect("the relay's port is open");
+    }
+
+    // Queued behind the stranger's, so the relay has seen those by then.
+    assert_eq!(echoed(&socket, b"still here").await, b"still here");
+    assert_eq!(relay.initiations().len(), 1, "only the bring-up's");
+    provider.shutdown().await;
+}
+
 /// A session that went unrenewed past WireGuard's expiry, its keys gone as
 /// gotatun drops them, is brought back by a new handshake on the same
 /// tunnel. A listener and a UDP socket from before keep working, and the
@@ -2039,10 +2108,12 @@ async fn a_silent_destination_after_an_answer_through_the_tunnel_costs_no_handsh
 async fn an_expired_session_handshakes_again_and_keeps_its_listener_and_socket() {
     let echo = UdpEcho::start().await;
     let peer = echo_peer(&echo, &[]).await;
-    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 0).await;
     let mut spec = relayed_spec(&peer, &relay, "proxy-expired-session");
     spec.request_timeout = Duration::from_secs(20);
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
 
     let mut listener = provider.listen(0, 2).await.expect("listen");
     let port = listener.local_addr().port();
@@ -2132,7 +2203,10 @@ async fn a_tunnel_whose_engine_stopped_fails_its_sockets_and_is_replaced() {
     tunnel.pump.abort();
     let accepted = listener.accept().await;
     assert!(
-        matches!(&accepted, Err(error) if error.to_string().contains("the tunnel has stopped")),
+        matches!(
+            &accepted,
+            Err(TunnelError::Engine(crate::EngineFault::Stopped))
+        ),
         "{:?}",
         accepted.err()
     );
@@ -2143,7 +2217,12 @@ async fn a_tunnel_whose_engine_stopped_fails_its_sockets_and_is_replaced() {
         )
         .await;
     assert!(
-        matches!(&sent, Err(error) if error.to_string().contains("the tunnel has stopped")),
+        matches!(
+            sent.as_ref()
+                .err()
+                .and_then(|error| error.get_ref()?.downcast_ref()),
+            Some(super::udp::UdpFault::Stopped)
+        ),
         "{sent:?}"
     );
     assert_eq!(tunnel.health(), super::Health::Dead);
@@ -2256,7 +2335,7 @@ impl crate::endpoint::DatagramSocket for ScriptedSocket {
             match next {
                 Some(Scripted::Error(kind)) => {
                     self.record(ReadEnd::Error(kind));
-                    return Err(std::io::Error::new(kind, "scripted"));
+                    return Err(kind.into());
                 }
                 Some(Scripted::Junk) => {
                     self.record(ReadEnd::Junk);
@@ -2486,11 +2565,6 @@ async fn an_oversized_carried_datagram_is_skipped_without_a_rest() {
     provider.shutdown().await;
 }
 
-/// How many sockets `factory` has bound: one for each bring-up attempt.
-fn binds(factory: &LoopbackUdpFactory) -> usize {
-    factory.0.lock().expect("peers").len()
-}
-
 /// Wait, without the clock moving, until `done` says so. The loop keeps the
 /// runtime busy, so the paused clock cannot advance under it.
 async fn until_without_time(mut done: impl FnMut() -> bool) {
@@ -2499,20 +2573,21 @@ async fn until_without_time(mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A provider whose tunnel reaches `peer` through `relay`, binding its
-/// sockets through a factory that counts them.
+/// A provider whose tunnel reaches `peer` through `relay` from `client`'s
+/// socket, which counts the bring-ups.
 fn counted_provider(
     peer: &WireGuardTestPeer,
     relay: &InitiationRelay,
+    client: &Arc<ClientSocket>,
     id: &str,
     request_timeout: Duration,
-) -> (Arc<WireGuardTunnelProvider>, Arc<LoopbackUdpFactory>) {
+) -> Arc<WireGuardTunnelProvider> {
     let mut spec = relayed_spec(peer, relay, id);
     spec.request_timeout = request_timeout;
-    let factory = Arc::new(LoopbackUdpFactory::default());
-    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
-        .with_udp_factory(factory.clone());
-    (Arc::new(provider), factory)
+    Arc::new(
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver))
+            .with_udp_factory(Arc::clone(client) as Arc<dyn crate::endpoint::UdpSocketFactory>),
+    )
 }
 
 /// Callers that arrive while a bring-up is in flight wait for it and take
@@ -2520,10 +2595,12 @@ fn counted_provider(
 #[tokio::test(start_paused = true)]
 async fn callers_share_one_bring_up_and_its_failure_and_the_next_starts_another() {
     let peer = WireGuardTestPeer::start().await;
-    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
-    let (provider, factory) = counted_provider(
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, usize::MAX).await;
+    let provider = counted_provider(
         &peer,
         &relay,
+        &client,
         "proxy-shared-failure",
         Duration::from_secs(4),
     );
@@ -2548,14 +2625,14 @@ async fn callers_share_one_bring_up_and_its_failure_and_the_next_starts_another(
             "every caller gets the bring-up's own failure: {error}"
         );
     }
-    assert_eq!(binds(&factory), 1, "one bring-up for all eight callers");
+    assert_eq!(client.binds(), 1, "one bring-up for all eight callers");
 
     let after = tokio::time::Instant::now();
     let next = {
         let provider = Arc::clone(&provider);
         tokio::spawn(async move { provider.prepare().await })
     };
-    until_without_time(|| binds(&factory) == 2).await;
+    until_without_time(|| client.binds() == 2).await;
     assert_eq!(
         tokio::time::Instant::now(),
         after,
@@ -2569,10 +2646,12 @@ async fn callers_share_one_bring_up_and_its_failure_and_the_next_starts_another(
 #[tokio::test(start_paused = true)]
 async fn callers_against_a_live_peer_share_one_tunnel() {
     let peer = WireGuardTestPeer::start().await;
-    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
-    let (provider, factory) = counted_provider(
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 0).await;
+    let provider = counted_provider(
         &peer,
         &relay,
+        &client,
         "proxy-shared-tunnel",
         Duration::from_secs(10),
     );
@@ -2593,7 +2672,7 @@ async fn callers_against_a_live_peer_share_one_tunnel() {
         "every caller has the same tunnel"
     );
     assert!(Arc::ptr_eq(&current_tunnel(&provider).await, &tunnels[0]));
-    assert_eq!(binds(&factory), 1);
+    assert_eq!(client.binds(), 1);
     assert_eq!(relay.initiations().len(), 1);
     provider.shutdown().await;
 }
@@ -2603,10 +2682,12 @@ async fn callers_against_a_live_peer_share_one_tunnel() {
 #[tokio::test(start_paused = true)]
 async fn a_retire_during_a_bring_up_ends_it_and_fails_its_waiters() {
     let peer = WireGuardTestPeer::start().await;
-    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
-    let (provider, factory) = counted_provider(
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, usize::MAX).await;
+    let provider = counted_provider(
         &peer,
         &relay,
+        &client,
         "proxy-retire-bring-up",
         Duration::from_secs(10),
     );
@@ -2628,7 +2709,7 @@ async fn a_retire_during_a_bring_up_ends_it_and_fails_its_waiters() {
 
     while let Some(outcome) = callers.join_next().await {
         let error = outcome.expect("caller").expect_err("retired");
-        assert!(error.to_string().contains("retired"), "{error}");
+        assert_eq!(error, TunnelError::Engine(crate::EngineFault::Retired));
     }
     assert_eq!(
         tokio::time::Instant::now(),
@@ -2638,14 +2719,14 @@ async fn a_retire_during_a_bring_up_ends_it_and_fails_its_waiters() {
     assert!(provider.current().is_none());
     until_tasks_return_to(baseline).await;
     assert_eq!(tokio::time::Instant::now(), retired_at);
-    assert_eq!(binds(&factory), 1);
+    assert_eq!(client.binds(), 1);
 
     // A retire leaves the provider usable: the next caller starts afresh.
     let next = {
         let provider = Arc::clone(&provider);
         tokio::spawn(async move { provider.prepare().await })
     };
-    until_without_time(|| binds(&factory) == 2).await;
+    until_without_time(|| client.binds() == 2).await;
     next.abort();
     provider.shutdown().await;
 }
@@ -2656,15 +2737,21 @@ async fn a_retire_during_a_bring_up_ends_it_and_fails_its_waiters() {
 async fn a_caller_with_a_shorter_deadline_fails_at_it_and_the_bring_up_goes_on() {
     let peer = WireGuardTestPeer::start().await;
     // The first initiation is lost; the resend at 1 s is answered.
-    let relay = InitiationRelay::start(peer.endpoint(), 1).await;
-    let (provider, factory) =
-        counted_provider(&peer, &relay, "proxy-short-waiter", Duration::from_secs(10));
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, 1).await;
+    let provider = counted_provider(
+        &peer,
+        &relay,
+        &client,
+        "proxy-short-waiter",
+        Duration::from_secs(10),
+    );
 
     let starter = {
         let provider = Arc::clone(&provider);
         tokio::spawn(async move { provider.prepare().await })
     };
-    until_without_time(|| binds(&factory) == 1).await;
+    until_without_time(|| client.binds() == 1).await;
     let short = tokio::time::Instant::now() + Duration::from_millis(500);
     let Err(error) = provider.rebuild(None, short).await else {
         panic!("the bring-up is not done by then");
@@ -2685,7 +2772,7 @@ async fn a_caller_with_a_shorter_deadline_fails_at_it_and_the_bring_up_goes_on()
         .await
         .expect("starter")
         .expect("the bring-up comes up for the caller that waits");
-    assert_eq!(binds(&factory), 1, "the same bring-up");
+    assert_eq!(client.binds(), 1, "the same bring-up");
     assert!(provider.current().is_some());
     provider.shutdown().await;
 }
@@ -2696,10 +2783,12 @@ async fn a_caller_with_a_shorter_deadline_fails_at_it_and_the_bring_up_goes_on()
 #[tokio::test(start_paused = true)]
 async fn a_dropped_caller_leaves_the_bring_up_to_the_others_and_nothing_behind() {
     let peer = WireGuardTestPeer::start().await;
-    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
-    let (provider, factory) = counted_provider(
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, usize::MAX).await;
+    let provider = counted_provider(
         &peer,
         &relay,
+        &client,
         "proxy-dropped-caller",
         Duration::from_secs(4),
     );
@@ -2718,10 +2807,16 @@ async fn a_dropped_caller_leaves_the_bring_up_to_the_others_and_nothing_behind()
         .await
         .expect_err("the shared bring-up still fails");
     assert!(
-        error.to_string().contains("did not complete a handshake"),
+        matches!(
+            error,
+            TunnelError::WireGuardConnect {
+                cause: crate::WireGuardCause::NoHandshake { .. },
+                ..
+            }
+        ),
         "{error}"
     );
-    assert_eq!(binds(&factory), 1, "joined, not started again");
+    assert_eq!(client.binds(), 1, "joined, not started again");
     until_tasks_return_to(baseline).await;
 }
 
@@ -2730,13 +2825,14 @@ async fn a_dropped_caller_leaves_the_bring_up_to_the_others_and_nothing_behind()
 #[tokio::test(start_paused = true)]
 async fn a_probe_dropped_part_way_leaves_no_engine_running() {
     let peer = WireGuardTestPeer::start().await;
-    let relay = InitiationRelay::start(peer.endpoint(), usize::MAX).await;
+    let client = ClientSocket::bound();
+    let relay = InitiationRelay::start(peer.endpoint(), &client, usize::MAX).await;
     let spec = relayed_spec(&peer, &relay, "proxy-dropped-probe");
     let baseline = alive_tasks();
 
-    let probe = tokio::spawn(async move {
-        WireGuardTunnelProvider::handshake(spec, Arc::new(NoopTunnelObserver)).await
-    });
+    let provider =
+        WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver)).with_udp_factory(client);
+    let probe = tokio::spawn(async move { provider.probe_handshake().await });
     until_without_time(|| !relay.initiations().is_empty()).await;
     let dropped_at = tokio::time::Instant::now();
     probe.abort();

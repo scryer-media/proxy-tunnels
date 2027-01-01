@@ -10,7 +10,7 @@ use http::{Request, Response, StatusCode};
 use tokio::sync::oneshot::{self};
 
 use crate::client::SendRequest;
-use crate::error::{Code, ConnectionError, LocalError, StreamError};
+use crate::error::{Code, ConnectionError, ErrorCause, LocalError, StreamError};
 use crate::quic::ConnectionErrorIncoming;
 use crate::tests::get_stream_blocking;
 use crate::{client, server, ConnectionState};
@@ -374,16 +374,16 @@ async fn client_error_on_bidi_recv() {
             ConnectionError::Local {
                 error: LocalError::Application {
                     code: Code::H3_STREAM_CREATION_ERROR,
-                    reason: reason_string
+                    reason
                 }
-            } if reason_string.starts_with("client received a server-initiated bidirectional stream")
+            } if matches!(reason, ErrorCause::ServerBidirectionalStream)
         );
         assert_matches!(send.send_request(Request::get("http://no.way").body(()).unwrap())
             .await.map(|_| ()).unwrap_err(),
             StreamError::ConnectionError(
-                ConnectionError::Local { error: LocalError::Application { code: Code::H3_STREAM_CREATION_ERROR, reason: reason_string } }
+                ConnectionError::Local { error: LocalError::Application { code: Code::H3_STREAM_CREATION_ERROR, reason } }
             )
-            if reason_string.starts_with("client received a server-initiated bidirectional stream")
+            if matches!(reason, ErrorCause::ServerBidirectionalStream)
         );
     };
 
@@ -501,20 +501,20 @@ async fn control_close_send_error() {
             ConnectionError::Local {
                 error: LocalError::Application {
                     code: Code::H3_CLOSED_CRITICAL_STREAM,
-                    reason: reason_string
+                    reason
                 }
             }
-            if reason_string.starts_with("control stream was closed"));
+            if matches!(reason, ErrorCause::ControlStreamClosed));
         // Poll it once again returns the previously stored error
         assert_matches!(
             incoming.accept().await.map(|_| ()).unwrap_err(),
             ConnectionError::Local {
                 error: LocalError::Application {
                     code: Code::H3_CLOSED_CRITICAL_STREAM,
-                    reason: reason_string
+                    reason
                 }
             }
-            if reason_string.starts_with("control stream was closed"));
+            if matches!(reason, ErrorCause::ControlStreamClosed));
     };
 
     tokio::join!(server_fut, client_fut);

@@ -13,6 +13,7 @@ use http::request;
 #[cfg(feature = "tracing")]
 use tracing::{info, instrument, trace};
 
+use crate::error::{ErrorCause, FrameKind};
 use crate::{
     connection::{self, ConnectionInner},
     error::{
@@ -163,7 +164,7 @@ where
         let headers = Header::request(method, uri, headers, extensions).map_err(|_e| {
             self.handle_connection_error_on_stream(InternalConnectionError {
                 code: Code::H3_INTERNAL_ERROR,
-                message: "Failed to build request headers".to_string(),
+                cause: ErrorCause::RequestHeaders,
             })
         })?;
 
@@ -190,7 +191,7 @@ where
         let mem_size = qpack::encode_stateless(&mut block, headers).map_err(|_e| {
             self.handle_connection_error_on_stream(InternalConnectionError {
                 code: Code::H3_INTERNAL_ERROR,
-                message: "Failed to encode headers".to_string(),
+                cause: ErrorCause::EncodeHeaders,
             })
         })?;
 
@@ -261,7 +262,7 @@ where
         {
             self.handle_connection_error_on_stream(InternalConnectionError::new(
                 Code::H3_NO_ERROR,
-                "Connection closed by client".to_string(),
+                ErrorCause::ClosedByClient,
             ));
         }
     }
@@ -433,7 +434,9 @@ where
                         return Poll::Ready(self.inner.handle_connection_error(
                             InternalConnectionError::new(
                                 Code::H3_ID_ERROR,
-                                format!("non-request StreamId in a GoAway frame: {}", id),
+                                ErrorCause::GoawayNotRequest {
+                                    id: id.into_inner(),
+                                },
                             ),
                         ));
                     }
@@ -457,7 +460,7 @@ where
                     return Poll::Ready(self.inner.handle_connection_error(
                         InternalConnectionError::new(
                             Code::H3_FRAME_UNEXPECTED,
-                            format!("on client control stream: {:?}", frame),
+                            ErrorCause::NotForClient(FrameKind::from(&frame)),
                         ),
                     ));
                 }
@@ -477,7 +480,7 @@ where
                 self.inner
                     .handle_connection_error(InternalConnectionError::new(
                         Code::H3_STREAM_CREATION_ERROR,
-                        "client received a server-initiated bidirectional stream".to_string(),
+                        ErrorCause::ServerBidirectionalStream,
                     )),
             );
         }

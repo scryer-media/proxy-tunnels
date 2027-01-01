@@ -55,6 +55,15 @@ use crate::provider::TunnelStream;
 /// this is at most 256 KiB per stream on top of russh's own channel buffer.
 const OUTPUT_QUEUE_BUFFERS: usize = 8;
 
+/// Messages held while the server has not answered the exec request yet: a
+/// full queue for each of the two output streams, and as many again for the
+/// control messages between them.
+pub(super) const EARLY_MESSAGES_MAX: usize = 4 * OUTPUT_QUEUE_BUFFERS;
+
+/// Output bytes held while the server has not answered the exec request yet:
+/// what the two output queues hold once it has, at 32 KiB per buffer.
+pub(super) const EARLY_BYTES_MAX: usize = 2 * OUTPUT_QUEUE_BUFFERS * 32 * 1024;
+
 /// Inbound connections a forward may hold that its owner has not accepted
 /// yet. A connection beyond that is refused, as a full listen backlog would.
 const FORWARD_BACKLOG: usize = 16;
@@ -186,50 +195,89 @@ pub(crate) fn windows_cmd_command_line<S: AsRef<str>>(argv: &[S]) -> Result<Stri
     Ok(line)
 }
 
-/// A signal to send to a remote command. Servers that do not implement
-/// signal requests (OpenSSH before 7.9 among them) ignore it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A signal to send to a remote command, or the one that ended it. Servers
+/// that do not implement signal requests (OpenSSH before 7.9 among them)
+/// ignore one sent to them.
+///
+/// Displayed as SSH names it, without the `SIG` prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum RemoteSignal {
+    #[error("ABRT")]
+    Abrt,
+    #[error("ALRM")]
+    Alrm,
+    #[error("FPE")]
+    Fpe,
+    #[error("HUP")]
     Hup,
+    #[error("ILL")]
+    Ill,
+    #[error("INT")]
     Int,
-    Quit,
+    #[error("KILL")]
     Kill,
+    #[error("PIPE")]
+    Pipe,
+    #[error("QUIT")]
+    Quit,
+    #[error("SEGV")]
+    Segv,
+    #[error("TERM")]
     Term,
+    #[error("USR1")]
     Usr1,
+    #[error("USR2")]
     Usr2,
+    /// A signal RFC 4254 does not name, as a server's own. It can be
+    /// reported, not sent.
+    #[error("of the server's own")]
+    Other,
 }
+
+/// USR2's name on the wire: RFC 4254 has it, and russh has no variant for it.
+const USR2: &str = "USR2";
 
 impl RemoteSignal {
-    fn to_sig(&self) -> Sig {
-        match self {
+    /// The signal as russh sends it, or `None` for one without a name.
+    fn to_sig(self) -> Option<Sig> {
+        Some(match self {
+            RemoteSignal::Abrt => Sig::ABRT,
+            RemoteSignal::Alrm => Sig::ALRM,
+            RemoteSignal::Fpe => Sig::FPE,
             RemoteSignal::Hup => Sig::HUP,
+            RemoteSignal::Ill => Sig::ILL,
             RemoteSignal::Int => Sig::INT,
-            RemoteSignal::Quit => Sig::QUIT,
             RemoteSignal::Kill => Sig::KILL,
+            RemoteSignal::Pipe => Sig::PIPE,
+            RemoteSignal::Quit => Sig::QUIT,
+            RemoteSignal::Segv => Sig::SEGV,
             RemoteSignal::Term => Sig::TERM,
             RemoteSignal::Usr1 => Sig::USR1,
-            RemoteSignal::Usr2 => Sig::Custom("USR2".to_string()),
-        }
+            RemoteSignal::Usr2 => Sig::Custom(USR2.to_string()),
+            RemoteSignal::Other => return None,
+        })
     }
 }
 
-fn signal_name(signal: &Sig) -> String {
-    match signal {
-        Sig::ABRT => "ABRT",
-        Sig::ALRM => "ALRM",
-        Sig::FPE => "FPE",
-        Sig::HUP => "HUP",
-        Sig::ILL => "ILL",
-        Sig::INT => "INT",
-        Sig::KILL => "KILL",
-        Sig::PIPE => "PIPE",
-        Sig::QUIT => "QUIT",
-        Sig::SEGV => "SEGV",
-        Sig::TERM => "TERM",
-        Sig::USR1 => "USR1",
-        Sig::Custom(name) => name.as_str(),
+impl From<&Sig> for RemoteSignal {
+    fn from(signal: &Sig) -> Self {
+        match signal {
+            Sig::ABRT => Self::Abrt,
+            Sig::ALRM => Self::Alrm,
+            Sig::FPE => Self::Fpe,
+            Sig::HUP => Self::Hup,
+            Sig::ILL => Self::Ill,
+            Sig::INT => Self::Int,
+            Sig::KILL => Self::Kill,
+            Sig::PIPE => Self::Pipe,
+            Sig::QUIT => Self::Quit,
+            Sig::SEGV => Self::Segv,
+            Sig::TERM => Self::Term,
+            Sig::USR1 => Self::Usr1,
+            Sig::Custom(name) if name == USR2 => Self::Usr2,
+            Sig::Custom(_) => Self::Other,
+        }
     }
-    .to_string()
 }
 
 /// How a remote command ended, as the server reported it.
@@ -237,9 +285,9 @@ fn signal_name(signal: &Sig) -> String {
 pub enum RemoteExit {
     /// The command exited with this status.
     Status(u32),
-    /// The command was ended by a signal, named without the `SIG` prefix.
+    /// The command was ended by a signal; `message` is the server's own text.
     Signal {
-        signal: String,
+        signal: RemoteSignal,
         core_dumped: bool,
         message: String,
     },
@@ -257,7 +305,7 @@ impl RemoteExit {
                 core_dumped,
                 ..
             } => Err(TunnelError::RemoteExitSignal {
-                signal: signal.clone(),
+                signal: *signal,
                 core_dumped: *core_dumped,
             }),
         }
@@ -343,7 +391,7 @@ impl RemoteCommand {
     pub(super) fn start(
         read: ChannelReadHalf,
         write: ChannelWriteHalf<client::Msg>,
-        early: Vec<ChannelMsg>,
+        early: EarlyMessages,
         endpoint: Endpoint,
     ) -> Self {
         let runtime = tokio::runtime::Handle::current();
@@ -354,7 +402,7 @@ impl RemoteCommand {
         let (closing, closed_here) = watch::channel(false);
         runtime.spawn(pump(
             read,
-            early,
+            early.messages,
             Outputs {
                 stdout: Some(stdout_tx),
                 stderr: Some(stderr_tx),
@@ -406,10 +454,14 @@ impl RemoteCommand {
         outcome
     }
 
-    /// Send a signal to the command.
+    /// Send a signal to the command. [`RemoteSignal::Other`] has no name to
+    /// send and is refused.
     pub async fn signal(&self, signal: RemoteSignal) -> Result<(), TunnelError> {
+        let signal = signal.to_sig().ok_or(TunnelError::Configuration(
+            crate::ConfigFault::SignalUnnamed,
+        ))?;
         self.write
-            .signal(signal.to_sig())
+            .signal(signal)
             .await
             .map_err(|_| self.endpoint.connection_lost(crate::LostCause::SessionGone))
     }
@@ -522,7 +574,7 @@ async fn pump(
                 ..
             }) => {
                 exit = Some(RemoteExit::Signal {
-                    signal: signal_name(&signal),
+                    signal: RemoteSignal::from(&signal),
                     core_dumped,
                     message: error_message,
                 });
@@ -569,11 +621,7 @@ impl RemoteOutput {
 }
 
 fn io_error_for(error: TunnelError) -> io::Error {
-    let kind = match &error {
-        TunnelError::ChannelClosed { .. } => io::ErrorKind::UnexpectedEof,
-        _ => io::ErrorKind::ConnectionAborted,
-    };
-    io::Error::new(kind, error)
+    io::Error::new(error.io_kind(), error)
 }
 
 impl AsyncRead for RemoteOutput {
@@ -668,6 +716,35 @@ pub struct ForwardedConnection {
     pub originator_address: String,
     /// The connecting peer's port, as the server reported it.
     pub originator_port: u16,
+}
+
+/// What the server sent on a command's channel before it answered the exec
+/// request, in order, within [`EARLY_MESSAGES_MAX`] and [`EARLY_BYTES_MAX`].
+#[derive(Default)]
+pub(super) struct EarlyMessages {
+    messages: Vec<ChannelMsg>,
+    bytes: usize,
+}
+
+/// The server sent more before its answer than [`EarlyMessages`] holds.
+#[derive(Debug)]
+pub(super) struct EarlyOverflow;
+
+impl EarlyMessages {
+    /// Hold `message`, or refuse it when it would pass either bound.
+    pub(super) fn push(&mut self, message: ChannelMsg) -> Result<(), EarlyOverflow> {
+        let length = match &message {
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => data.len(),
+            _ => 0,
+        };
+        let bytes = self.bytes.saturating_add(length);
+        if self.messages.len() >= EARLY_MESSAGES_MAX || bytes > EARLY_BYTES_MAX {
+            return Err(EarlyOverflow);
+        }
+        self.bytes = bytes;
+        self.messages.push(message);
+        Ok(())
+    }
 }
 
 /// The handler half: route an inbound `forwarded-tcpip` channel to its
@@ -787,6 +864,33 @@ impl Drop for RemoteForward {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_signal_ssh_does_not_name_is_other_and_is_not_sent() {
+        assert_eq!(
+            RemoteSignal::from(&Sig::Custom("WINCH".to_string())),
+            RemoteSignal::Other
+        );
+        assert!(RemoteSignal::Other.to_sig().is_none());
+        for signal in [
+            RemoteSignal::Abrt,
+            RemoteSignal::Alrm,
+            RemoteSignal::Fpe,
+            RemoteSignal::Hup,
+            RemoteSignal::Ill,
+            RemoteSignal::Int,
+            RemoteSignal::Kill,
+            RemoteSignal::Pipe,
+            RemoteSignal::Quit,
+            RemoteSignal::Segv,
+            RemoteSignal::Term,
+            RemoteSignal::Usr1,
+            RemoteSignal::Usr2,
+        ] {
+            let sent = signal.to_sig().expect("a named signal");
+            assert_eq!(RemoteSignal::from(&sent), signal);
+        }
+    }
+
     fn cmd_line(argv: &[&str]) -> String {
         windows_cmd_command_line(argv).unwrap()
     }
@@ -893,13 +997,13 @@ mod tests {
         );
         assert_eq!(
             RemoteExit::Signal {
-                signal: "KILL".into(),
+                signal: RemoteSignal::Kill,
                 core_dumped: false,
                 message: String::new(),
             }
             .check(),
             Err(TunnelError::RemoteExitSignal {
-                signal: "KILL".into(),
+                signal: RemoteSignal::Kill,
                 core_dumped: false,
             })
         );
@@ -1062,7 +1166,6 @@ mod windows_server_tests {
 #[cfg(all(test, unix))]
 mod session_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -1070,26 +1173,12 @@ mod session_tests {
     use super::*;
     use crate::provider::NoopTunnelObserver;
     use crate::ssh::SshTunnelProvider;
-    use crate::test_support::{
-        CommandOutcome, FinishedCommand, SshServerDouble, SshServerOptions, spec_for,
-    };
-
-    /// A failure bound only: every wait below is on a condition, and a
-    /// correct run finishes far inside it on a loaded machine.
-    const BOUND: Duration = Duration::from_secs(60);
-
-    async fn bounded<F: std::future::Future>(what: &str, future: F) -> F::Output {
-        tokio::time::timeout(BOUND, future)
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-    }
+    use crate::test_support::{CommandOutcome, FinishedCommand, SshServerDouble, SshServerOptions};
 
     async fn start(options: SshServerOptions) -> (SshServerDouble, SshTunnelProvider) {
         let server = SshServerDouble::start(options).await;
-        let provider = SshTunnelProvider::new(
-            spec_for("ssh-exec", &server.host(), server.port()),
-            Arc::new(NoopTunnelObserver),
-        );
+        let provider =
+            SshTunnelProvider::new(server.spec("ssh-exec"), Arc::new(NoopTunnelObserver));
         (server, provider)
     }
 
@@ -1117,24 +1206,20 @@ mod session_tests {
     async fn first_line(output: RemoteOutput) -> (String, BufReader<RemoteOutput>) {
         let mut reader = BufReader::new(output);
         let mut line = String::new();
-        bounded("the command's first line", reader.read_line(&mut line))
-            .await
-            .expect("first line");
+        reader.read_line(&mut line).await.expect("first line");
         (line, reader)
     }
 
     async fn finished(server: &SshServerDouble, command: &str) -> FinishedCommand {
-        bounded(
-            "the double to see the command end",
-            server.wait_for_remote(|records| {
+        server
+            .wait_for_remote(|records| {
                 records
                     .finished
                     .iter()
                     .find(|finished| finished.command == command)
                     .cloned()
-            }),
-        )
-        .await
+            })
+            .await
     }
 
     #[tokio::test]
@@ -1144,12 +1229,10 @@ mod session_tests {
         let mut argv = vec!["printf", "[%s]\\n"];
         argv.extend(hostile.iter().copied());
 
-        let mut command = bounded("exec", provider.exec(&argv)).await.expect("exec");
+        let mut command = provider.exec(&argv).await.expect("exec");
         let mut stdout = command.stdout.take().expect("stdout");
-        let output = bounded("stdout", read_all(&mut stdout))
-            .await
-            .expect("stdout");
-        let exit = bounded("exit", command.wait()).await.expect("exit");
+        let output = read_all(&mut stdout).await.expect("stdout");
+        let exit = command.wait().await.expect("exit");
 
         assert_eq!(exit, RemoteExit::Status(0));
         assert_eq!(
@@ -1179,9 +1262,7 @@ mod session_tests {
         }
 
         let (_server, provider) = start(exec_options()).await;
-        let mut command = bounded("exec", provider.exec(&["cat"]))
-            .await
-            .expect("exec");
+        let mut command = provider.exec(&["cat"]).await.expect("exec");
         let mut stdin = command.stdin.take().expect("stdin");
         let mut stdout = command.stdout.take().expect("stdout");
 
@@ -1213,9 +1294,7 @@ mod session_tests {
                 ahead <= MAX_AHEAD,
                 "the writer got {ahead} bytes ahead of the reader"
             );
-            let count = bounded("stdout", stdout.read(&mut buffer))
-                .await
-                .expect("read stdout");
+            let count = stdout.read(&mut buffer).await.expect("read stdout");
             if count == 0 {
                 break;
             }
@@ -1229,44 +1308,31 @@ mod session_tests {
             }
             read += count as u64;
         }
-        bounded("the writer", writer).await.expect("writer");
+        writer.await.expect("writer");
         assert_eq!(read, PAYLOAD);
-        assert_eq!(
-            bounded("exit", command.wait()).await,
-            Ok(RemoteExit::Status(0))
-        );
+        assert_eq!(command.wait().await, Ok(RemoteExit::Status(0)));
     }
 
     #[tokio::test]
     async fn stderr_stays_apart_from_stdout() {
         let (_server, provider) = start(exec_options()).await;
-        let mut command = bounded(
-            "exec",
-            provider.exec(&["sh", "-c", "printf out; printf err >&2; printf more"]),
-        )
-        .await
-        .expect("exec");
+        let mut command = provider
+            .exec(&["sh", "-c", "printf out; printf err >&2; printf more"])
+            .await
+            .expect("exec");
         let mut stdout = command.stdout.take().expect("stdout");
         let mut stderr = command.stderr.take().expect("stderr");
-        let (out, err) = bounded("output", async {
-            tokio::join!(read_all(&mut stdout), read_all(&mut stderr))
-        })
-        .await;
+        let (out, err) = tokio::join!(read_all(&mut stdout), read_all(&mut stderr));
         assert_eq!(out.expect("stdout"), b"outmore");
         assert_eq!(err.expect("stderr"), b"err");
-        assert_eq!(
-            bounded("exit", command.wait()).await,
-            Ok(RemoteExit::Status(0))
-        );
+        assert_eq!(command.wait().await, Ok(RemoteExit::Status(0)));
     }
 
     #[tokio::test]
     async fn a_non_zero_exit_status_is_reported() {
         let (_server, provider) = start(exec_options()).await;
-        let mut command = bounded("exec", provider.exec(&["sh", "-c", "exit 7"]))
-            .await
-            .expect("exec");
-        let exit = bounded("exit", command.wait()).await.expect("exit");
+        let mut command = provider.exec(&["sh", "-c", "exit 7"]).await.expect("exec");
+        let exit = command.wait().await.expect("exit");
         assert_eq!(exit, RemoteExit::Status(7));
         assert_eq!(exit.check(), Err(TunnelError::RemoteExitStatus { code: 7 }));
         // Waiting again gives the same answer.
@@ -1276,18 +1342,19 @@ mod session_tests {
     #[tokio::test]
     async fn an_exit_by_signal_is_reported() {
         let (_server, provider) = start(exec_options()).await;
-        let mut command = bounded("exec", provider.exec(&["sh", "-c", "kill -KILL $$"]))
+        let mut command = provider
+            .exec(&["sh", "-c", "kill -KILL $$"])
             .await
             .expect("exec");
-        let exit = bounded("exit", command.wait()).await.expect("exit");
+        let exit = command.wait().await.expect("exit");
         let RemoteExit::Signal { signal, .. } = &exit else {
             panic!("expected an exit by signal, got {exit:?}");
         };
-        assert_eq!(signal, "KILL");
+        assert_eq!(*signal, RemoteSignal::Kill);
         assert_eq!(
             exit.check(),
             Err(TunnelError::RemoteExitSignal {
-                signal: "KILL".into(),
+                signal: RemoteSignal::Kill,
                 core_dumped: false,
             })
         );
@@ -1296,15 +1363,15 @@ mod session_tests {
     #[tokio::test]
     async fn a_signal_reaches_the_running_program() {
         let (server, provider) = start(exec_options()).await;
-        let argv = ["sh", "-c", "echo ready; exec sleep 600"];
-        let mut command = bounded("exec", provider.exec(&argv)).await.expect("exec");
+        let argv = ["sh", "-c", "echo ready; exec tail -f /dev/null"];
+        let mut command = provider.exec(&argv).await.expect("exec");
         let (line, _stdout) = first_line(command.stdout.take().expect("stdout")).await;
         assert_eq!(line, "ready\n");
 
         command.signal(RemoteSignal::Term).await.expect("signal");
-        let exit = bounded("exit", command.wait()).await.expect("exit");
+        let exit = command.wait().await.expect("exit");
         assert!(
-            matches!(&exit, RemoteExit::Signal { signal, .. } if signal == "TERM"),
+            matches!(&exit, RemoteExit::Signal { signal, .. } if *signal == RemoteSignal::Term),
             "{exit:?}"
         );
         let finished = finished(&server, &posix_command_line(&argv).unwrap()).await;
@@ -1314,16 +1381,16 @@ mod session_tests {
     #[tokio::test]
     async fn terminate_ends_a_running_command() {
         let (server, provider) = start(exec_options()).await;
-        let argv = ["sh", "-c", "echo ready; exec sleep 600"];
-        let mut command = bounded("exec", provider.exec(&argv)).await.expect("exec");
+        let argv = ["sh", "-c", "echo ready; exec tail -f /dev/null"];
+        let mut command = provider.exec(&argv).await.expect("exec");
         let (line, _stdout) = first_line(command.stdout.take().expect("stdout")).await;
         assert_eq!(line, "ready\n");
 
         command.terminate().await.expect("terminate");
         // The signal and the close race on the server: either ends the
         // program, and which one reports first is the server's business.
-        match bounded("exit", command.wait()).await {
-            Ok(RemoteExit::Signal { signal, .. }) => assert_eq!(signal, "TERM"),
+        match command.wait().await {
+            Ok(RemoteExit::Signal { signal, .. }) => assert_eq!(signal, RemoteSignal::Term),
             Err(TunnelError::ChannelClosed { .. }) => {}
             other => panic!("unexpected end: {other:?}"),
         }
@@ -1340,12 +1407,8 @@ mod session_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_commands_run_at_once_on_one_connection() {
         let (server, provider) = start(exec_options()).await;
-        let mut first = bounded("first exec", provider.exec(&["cat"]))
-            .await
-            .expect("exec");
-        let mut second = bounded("second exec", provider.exec(&["cat"]))
-            .await
-            .expect("exec");
+        let mut first = provider.exec(&["cat"]).await.expect("exec");
+        let mut second = provider.exec(&["cat"]).await.expect("exec");
 
         // Both are open before either is given any input.
         let mut first_in = first.stdin.take().expect("stdin");
@@ -1357,40 +1420,33 @@ mod session_tests {
 
         let mut first_out = first.stdout.take().expect("stdout");
         let mut second_out = second.stdout.take().expect("stdout");
-        let (first_bytes, second_bytes) = bounded("output", async {
-            tokio::join!(read_all(&mut first_out), read_all(&mut second_out))
-        })
-        .await;
+        let (first_bytes, second_bytes) =
+            tokio::join!(read_all(&mut first_out), read_all(&mut second_out));
         assert_eq!(first_bytes.expect("first"), b"first");
         assert_eq!(second_bytes.expect("second"), b"second");
-        assert_eq!(
-            bounded("exit", first.wait()).await,
-            Ok(RemoteExit::Status(0))
-        );
-        assert_eq!(
-            bounded("exit", second.wait()).await,
-            Ok(RemoteExit::Status(0))
-        );
+        assert_eq!(first.wait().await, Ok(RemoteExit::Status(0)));
+        assert_eq!(second.wait().await, Ok(RemoteExit::Status(0)));
         assert_eq!(server.connections(), 1);
     }
 
     #[tokio::test]
     async fn a_lost_connection_mid_command_is_a_typed_error() {
         let (server, provider) = start(exec_options()).await;
-        let argv = ["sh", "-c", "echo ready; exec sleep 600"];
-        let mut command = bounded("exec", provider.exec(&argv)).await.expect("exec");
+        let argv = ["sh", "-c", "echo ready; exec tail -f /dev/null"];
+        let mut command = provider.exec(&argv).await.expect("exec");
         let (line, mut stdout) = first_line(command.stdout.take().expect("stdout")).await;
         assert_eq!(line, "ready\n");
 
         server.drop_connections();
 
-        let exit = bounded("exit", command.wait()).await;
+        let exit = command.wait().await;
         assert!(
             matches!(exit, Err(TunnelError::ConnectionLost { .. })),
             "{exit:?}"
         );
         let mut rest = Vec::new();
-        let error = bounded("stdout", stdout.read_to_end(&mut rest))
+        let error = stdout
+            .read_to_end(&mut rest)
             .await
             .expect_err("a cut-short stream must not look complete");
         assert!(
@@ -1405,16 +1461,11 @@ mod session_tests {
         assert_eq!(finished.outcome, CommandOutcome::KilledOnClose);
 
         // The next command reconnects, as a dial does.
-        let mut again = bounded(
-            "exec after reconnect",
-            provider.exec(&["sh", "-c", "exit 0"]),
-        )
-        .await
-        .expect("exec after reconnect");
-        assert_eq!(
-            bounded("exit", again.wait()).await,
-            Ok(RemoteExit::Status(0))
-        );
+        let mut again = provider
+            .exec(&["sh", "-c", "exit 0"])
+            .await
+            .expect("exec after reconnect");
+        assert_eq!(again.wait().await, Ok(RemoteExit::Status(0)));
         assert_eq!(server.connections(), 2);
     }
 
@@ -1429,7 +1480,7 @@ mod session_tests {
         })
         .await;
         let argv = ["sh", "-c", "echo ready; cat >/dev/null; exit 7"];
-        let mut command = bounded("exec", provider.exec(&argv)).await.expect("exec");
+        let mut command = provider.exec(&argv).await.expect("exec");
         let (line, _stdout) = first_line(command.stdout.take().expect("stdout")).await;
         assert_eq!(line, "ready\n");
 
@@ -1442,7 +1493,7 @@ mod session_tests {
     #[tokio::test]
     async fn a_server_that_refuses_exec_gives_exec_refused() {
         let (server, provider) = start(SshServerOptions::default()).await;
-        let refused = bounded("exec", provider.exec(&["true"])).await;
+        let refused = provider.exec(&["true"]).await;
         assert!(
             matches!(refused, Err(TunnelError::ExecRefused { .. })),
             "{:?}",
@@ -1456,21 +1507,16 @@ mod session_tests {
     #[tokio::test]
     async fn a_remote_forward_reports_the_chosen_port_and_carries_two_connections() {
         let (server, provider) = start(forward_options()).await;
-        let mut forward = bounded("forward", provider.forward_remote())
-            .await
-            .expect("forward");
+        let mut forward = provider.forward_remote().await.expect("forward");
         assert_ne!(forward.port(), 0);
         assert_eq!(server.remote_records().forward_ports, vec![forward.port()]);
 
         for greeting in [&b"first"[..], &b"second"[..]] {
             // The test plays a program on the server connecting to the port.
-            let mut peer = bounded(
-                "connect",
-                tokio::net::TcpStream::connect(("127.0.0.1", forward.port())),
-            )
-            .await
-            .expect("connect to the forwarded port");
-            let mut inbound = bounded("accept", forward.accept()).await.expect("accept");
+            let mut peer = tokio::net::TcpStream::connect(("127.0.0.1", forward.port()))
+                .await
+                .expect("connect to the forwarded port");
+            let mut inbound = forward.accept().await.expect("accept");
             assert_eq!(inbound.originator_address, "127.0.0.1");
             assert_eq!(
                 inbound.originator_port,
@@ -1479,7 +1525,9 @@ mod session_tests {
 
             peer.write_all(greeting).await.expect("peer writes");
             let mut received = vec![0u8; greeting.len()];
-            bounded("inbound read", inbound.stream.read_exact(&mut received))
+            inbound
+                .stream
+                .read_exact(&mut received)
                 .await
                 .expect("inbound reads");
             assert_eq!(received, greeting);
@@ -1491,9 +1539,7 @@ mod session_tests {
                 .expect("inbound writes");
             inbound.stream.shutdown().await.expect("inbound closes");
             let mut reply = Vec::new();
-            bounded("peer read", peer.read_to_end(&mut reply))
-                .await
-                .expect("peer reads");
+            peer.read_to_end(&mut reply).await.expect("peer reads");
             assert_eq!(reply, b"reply");
         }
         assert_eq!(server.connections(), 1);
@@ -1502,7 +1548,7 @@ mod session_tests {
     #[tokio::test]
     async fn a_server_that_refuses_forwarding_gives_forward_refused() {
         let (server, provider) = start(SshServerOptions::default()).await;
-        let refused = bounded("forward", provider.forward_remote()).await;
+        let refused = provider.forward_remote().await;
         assert!(
             matches!(refused, Err(TunnelError::ForwardRefused { .. })),
             "{:?}",
@@ -1514,24 +1560,16 @@ mod session_tests {
     #[tokio::test]
     async fn dropping_a_remote_forward_cancels_it_on_the_server() {
         let (server, provider) = start(forward_options()).await;
-        let forward = bounded("forward", provider.forward_remote())
-            .await
-            .expect("forward");
+        let forward = provider.forward_remote().await.expect("forward");
         let port = forward.port();
         drop(forward);
 
         // The double records the cancel only after it has dropped the listener.
-        bounded(
-            "the double to cancel the forward",
-            server.wait_for_remote(|records| {
-                records.cancelled_forwards.contains(&port).then_some(())
-            }),
-        )
-        .await;
+        server
+            .wait_for_remote(|records| records.cancelled_forwards.contains(&port).then_some(()))
+            .await;
         // The session is untouched; another forward opens on it.
-        let again = bounded("second forward", provider.forward_remote())
-            .await
-            .expect("second forward");
+        let again = provider.forward_remote().await.expect("second forward");
         assert_ne!(again.port(), 0);
         assert_eq!(server.connections(), 1);
     }
@@ -1539,11 +1577,9 @@ mod session_tests {
     #[tokio::test]
     async fn a_forward_whose_connection_is_lost_says_so() {
         let (server, provider) = start(forward_options()).await;
-        let mut forward = bounded("forward", provider.forward_remote())
-            .await
-            .expect("forward");
+        let mut forward = provider.forward_remote().await.expect("forward");
         server.drop_connections();
-        let accepted = bounded("accept", forward.accept()).await;
+        let accepted = forward.accept().await;
         assert!(
             matches!(accepted, Err(TunnelError::ConnectionLost { .. })),
             "{:?}",

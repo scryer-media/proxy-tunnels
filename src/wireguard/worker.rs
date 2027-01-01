@@ -53,7 +53,12 @@ impl TunnelWorker {
                     let _ = stopped.await;
                 });
             })
-            .and_then(|_| started.recv().map_err(std::io::Error::other)?)
+            .and_then(|_| {
+                // The thread ended before it answered.
+                started
+                    .recv()
+                    .map_err(|ended| std::io::Error::new(std::io::ErrorKind::BrokenPipe, ended))?
+            })
             .map(|handle| Self {
                 handle,
                 stop: Some(stop),

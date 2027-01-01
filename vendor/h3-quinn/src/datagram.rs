@@ -96,7 +96,7 @@ fn convert_h3_error_to_datagram_error(
         }
         ConnectionErrorIncoming::Timeout => h3_datagram::ConnectionErrorIncoming::Timeout,
         ConnectionErrorIncoming::InternalError(err) => {
-            h3_datagram::ConnectionErrorIncoming::InternalError(err)
+            h3_datagram::ConnectionErrorIncoming::InternalError(err.to_string())
         }
         ConnectionErrorIncoming::Undefined(error) => {
             h3_datagram::ConnectionErrorIncoming::Undefined(error)

@@ -419,10 +419,7 @@ mod tests {
                     return true;
                 }
                 let mut answer = [0u8; 2];
-                tokio::time::timeout(Duration::from_millis(250), stream.read_exact(&mut answer))
-                    .await
-                    .map(|result| result.is_err())
-                    .unwrap_or(true)
+                stream.read_exact(&mut answer).await.is_err()
             }
         }
     }

@@ -67,6 +67,11 @@ pub(crate) type InboundRx = mpsc::Receiver<Packet<Ip>>;
 /// Packets smoltcp emitted, on their way to gotatun for encryption.
 pub(crate) type OutboundTx = mpsc::Sender<Packet<Ip>>;
 
+/// The stack's end of the packet channel is gone: the tunnel is shutting down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the tunnel stack has stopped")]
+pub(crate) struct StackStopped;
+
 /// The [`IpSend`] half: what gotatun writes decrypted packets into.
 pub(crate) struct DeviceToStack {
     tx: mpsc::Sender<Packet<Ip>>,
@@ -81,7 +86,7 @@ impl IpSend for DeviceToStack {
         self.tx
             .send(packet)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the tunnel stack has stopped"))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, StackStopped))
     }
 }
 
@@ -106,10 +111,7 @@ impl IpRecv for StackToDevice {
         let wanted = self.rx.max_capacity();
         let taken = self.rx.recv_many(&mut self.batch, wanted).await;
         if taken == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the tunnel stack has stopped",
-            ));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, StackStopped));
         }
         Ok(self.batch.drain(..taken))
     }

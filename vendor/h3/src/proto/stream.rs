@@ -167,7 +167,7 @@ impl From<StreamId> for VarInt {
 }
 
 /// Invalid StreamId, for example because it's too large
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InvalidStreamId(pub(crate) u64);
 
 impl Display for InvalidStreamId {

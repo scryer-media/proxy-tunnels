@@ -41,6 +41,58 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// Why a measurement did not start or did not finish.
+#[derive(Debug, thiserror::Error)]
+enum ScaleFault {
+    #[error("usage: wireguard_socket_scale idle|trickle|upload N MIB RUNS")]
+    Usage,
+    #[error("mode is idle, trickle or upload; N is at least 1")]
+    Shape,
+    #[error("child stdout")]
+    ChildStdout,
+    #[error("unexpected peer line: {0:?}")]
+    PeerLine(String),
+    #[error("run {run} passed its bound of {bound:?}")]
+    RunBound { run: usize, bound: Duration },
+    #[error("a trickling connection ended early")]
+    TrickleEnded,
+    #[error("stream ended after {got} of {bytes} bytes")]
+    StreamEnded { got: u64, bytes: u64 },
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// What the connections beside the bulk ones do, and which way those move.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Idle,
+    Trickle,
+    Upload,
+}
+
+impl std::str::FromStr for Mode {
+    type Err = ScaleFault;
+
+    fn from_str(text: &str) -> Result<Self, ScaleFault> {
+        match text {
+            "idle" => Ok(Self::Idle),
+            "trickle" => Ok(Self::Trickle),
+            "upload" => Ok(Self::Upload),
+            _ => Err(ScaleFault::Shape),
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Idle => "idle",
+            Self::Trickle => "trickle",
+            Self::Upload => "upload",
+        })
+    }
+}
+
 const CHUNK: usize = 64 * 1024;
 const TRICKLE_BYTES: usize = 1024;
 const TRICKLE_EVERY: Duration = Duration::from_millis(100);
@@ -57,17 +109,17 @@ fn main() -> Result<(), Error> {
     }
     let (mode, n, mib, runs) = match args.as_slice() {
         [mode, n, mib, runs] => (
-            mode.as_str(),
+            mode.parse::<Mode>()?,
             n.parse::<usize>()?,
             mib.parse::<u64>()?,
             runs.parse::<usize>()?,
         ),
         _ => {
-            return Err("usage: wireguard_socket_scale idle|trickle|upload N MIB RUNS".into());
+            return Err(ScaleFault::Usage.into());
         }
     };
-    if !matches!(mode, "idle" | "trickle" | "upload") || n == 0 {
-        return Err("mode is idle, trickle or upload; N is at least 1".into());
+    if n == 0 {
+        return Err(ScaleFault::Shape.into());
     }
     runtime.block_on(client(mode, n, mib * 1024 * 1024, runs))
 }
@@ -75,6 +127,96 @@ fn main() -> Result<(), Error> {
 /// The private key of the far side.
 fn peer_key() -> [u8; 32] {
     test_key(40)
+}
+
+/// Connections the source serves at once: as many as one tunnel holds.
+const MAX_SOURCE_CONNECTIONS: usize = proxy_tunnels::MAX_MAX_SOCKETS;
+/// Longest a connection may stay without a header. The idle ones never send
+/// one and last as long as their run, so this is past the bound on a run.
+const HEADER_WAIT: Duration = Duration::from_secs(2 * RUN_BOUND.as_secs());
+/// Longest the source waits for one read or write of a transfer to move. A
+/// loopback transfer moves many times a second.
+const TRANSFER_IDLE: Duration = Duration::from_secs(60);
+/// Pause after a failed accept, so a lack of descriptors is not retried in a
+/// busy loop.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
+/// Serve every connection `source` accepts until the task is dropped, which
+/// ends them all.
+async fn serve_source(source: tokio::net::TcpListener) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        while connections.try_join_next().is_some() {}
+        if connections.len() >= MAX_SOURCE_CONNECTIONS {
+            connections.join_next().await;
+            continue;
+        }
+        match source.accept().await {
+            Ok((connection, _)) => {
+                connections.spawn(serve_connection(connection));
+            }
+            Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
+        }
+    }
+}
+
+/// What `transfer` moved, or `None` once it failed or stayed idle past
+/// [`TRANSFER_IDLE`].
+async fn moved<T>(transfer: impl Future<Output = std::io::Result<T>>) -> Option<T> {
+    tokio::time::timeout(TRANSFER_IDLE, transfer)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Send `length` bytes and close.
+async fn send_bytes(connection: &mut tokio::net::TcpStream, length: u64) -> Option<()> {
+    let buffer = vec![0u8; CHUNK];
+    let mut left = length;
+    while left > 0 {
+        let take = left.min(CHUNK as u64) as usize;
+        moved(connection.write_all(&buffer[..take])).await?;
+        left -= take as u64;
+    }
+    moved(connection.shutdown()).await
+}
+
+/// Read `length` bytes and answer one.
+async fn take_bytes(connection: &mut tokio::net::TcpStream, length: u64) -> Option<()> {
+    let mut buffer = vec![0u8; CHUNK];
+    let mut left = length;
+    while left > 0 {
+        match moved(connection.read(&mut buffer)).await? {
+            0 => return None,
+            read => left = left.saturating_sub(read as u64),
+        }
+    }
+    moved(connection.write_all(b"k")).await
+}
+
+/// Send [`TRICKLE_BYTES`] every [`TRICKLE_EVERY`] until the connection goes
+/// away.
+async fn trickle(connection: &mut tokio::net::TcpStream) -> Option<()> {
+    let mut tick = tokio::time::interval(TRICKLE_EVERY);
+    loop {
+        tick.tick().await;
+        moved(connection.write_all(&[0; TRICKLE_BYTES])).await?;
+    }
+}
+
+async fn serve_connection(mut connection: tokio::net::TcpStream) {
+    let mut header = [0u8; 9];
+    let asked = tokio::time::timeout(HEADER_WAIT, connection.read_exact(&mut header)).await;
+    if !matches!(asked, Ok(Ok(_))) {
+        return;
+    }
+    let [kind, length @ ..] = header;
+    let length = u64::from_be_bytes(length);
+    let _ = match kind {
+        b'D' => send_bytes(&mut connection, length).await,
+        b'U' => take_bytes(&mut connection, length).await,
+        _ => trickle(&mut connection).await,
+    };
 }
 
 /// The far side: one test peer whose TCP service forwards to a loopback
@@ -86,54 +228,7 @@ fn peer_key() -> [u8; 32] {
 async fn peer() -> Result<(), Error> {
     let source = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let source_addr = source.local_addr()?;
-    tokio::spawn(async move {
-        while let Ok((mut connection, _)) = source.accept().await {
-            tokio::spawn(async move {
-                let mut header = [0u8; 9];
-                if connection.read_exact(&mut header).await.is_err() {
-                    return;
-                }
-                let length = u64::from_be_bytes(header[1..].try_into().expect("eight bytes"));
-                let mut buffer = vec![0u8; CHUNK];
-                match header[0] {
-                    b'D' => {
-                        let mut left = length;
-                        while left > 0 {
-                            let take = left.min(CHUNK as u64) as usize;
-                            if connection.write_all(&buffer[..take]).await.is_err() {
-                                return;
-                            }
-                            left -= take as u64;
-                        }
-                        let _ = connection.shutdown().await;
-                    }
-                    b'U' => {
-                        let mut left = length;
-                        while left > 0 {
-                            match connection.read(&mut buffer).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(read) => left = left.saturating_sub(read as u64),
-                            }
-                        }
-                        let _ = connection.write_all(b"k").await;
-                    }
-                    _ => {
-                        let mut tick = tokio::time::interval(TRICKLE_EVERY);
-                        loop {
-                            tick.tick().await;
-                            if connection
-                                .write_all(&buffer[..TRICKLE_BYTES])
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
+    tokio::spawn(serve_source(source));
     // The far side must hold every connection the client opens; the
     // library's default cap (256) would refuse the 257th.
     let peer = WireGuardTestPeer::start_for_downloads_with_sockets(
@@ -169,17 +264,18 @@ fn header(kind: u8, length: u64) -> [u8; 9] {
     header
 }
 
-async fn client(mode: &str, n: usize, bytes: u64, runs: usize) -> Result<(), Error> {
+async fn client(mode: Mode, n: usize, bytes: u64, runs: usize) -> Result<(), Error> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("peer")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let mut ready = String::new();
-    std::io::BufReader::new(child.stdout.take().ok_or("child stdout")?).read_line(&mut ready)?;
+    std::io::BufReader::new(child.stdout.take().ok_or(ScaleFault::ChildStdout)?)
+        .read_line(&mut ready)?;
     let fields: Vec<&str> = ready.split_whitespace().collect();
     let ["READY", _source_port, peer_port] = fields.as_slice() else {
-        return Err(format!("unexpected peer line: {ready:?}").into());
+        return Err(ScaleFault::PeerLine(ready).into());
     };
     let spec = WireGuardSpec {
         proxy_config_id: "socket-scale".to_string(),
@@ -205,7 +301,7 @@ async fn client(mode: &str, n: usize, bytes: u64, runs: usize) -> Result<(), Err
             .with_udp_factory(Arc::new(SystemUdpSocketFactory)),
     );
     let destination = SocketAddr::new(IpAddr::V4(TEST_PEER_ADDRESS), TEST_PEER_HTTP_PORT);
-    let upload = mode == "upload";
+    let upload = mode == Mode::Upload;
 
     println!(
         "mode,N,run,MiB,seconds,MB_per_s,cpu_s_per_GB,user_s_per_GB,sys_s_per_GB,dgrams_sent_per_MiB,dgrams_recv_per_MiB"
@@ -216,7 +312,10 @@ async fn client(mode: &str, n: usize, bytes: u64, runs: usize) -> Result<(), Err
             one_run(&provider, destination, mode, upload, n, bytes, run == 1),
         )
         .await
-        .map_err(|_| format!("run {run} passed its bound of {RUN_BOUND:?}"))??;
+        .map_err(|_| ScaleFault::RunBound {
+            run,
+            bound: RUN_BOUND,
+        })??;
         let (seconds, before, after) = outcome;
         let mib = bytes as f64 / (1024.0 * 1024.0);
         let gigabytes = bytes as f64 / 1e9;
@@ -242,7 +341,7 @@ async fn client(mode: &str, n: usize, bytes: u64, runs: usize) -> Result<(), Err
 async fn one_run(
     provider: &WireGuardTunnelProvider,
     destination: SocketAddr,
-    mode: &str,
+    mode: Mode,
     upload: bool,
     n: usize,
     bytes: u64,
@@ -252,7 +351,7 @@ async fn one_run(
     let mut background: Vec<Box<dyn TunnelStream>> = Vec::with_capacity(n - 1);
     for _ in 1..n {
         let mut stream = provider.dial(&host, destination.port()).await?;
-        if mode == "trickle" {
+        if mode == Mode::Trickle {
             stream.write_all(&header(b'T', 0)).await?;
         }
         background.push(stream);
@@ -261,7 +360,7 @@ async fn one_run(
     // piece, so every one is moving before the clock starts.
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut readers = tokio::task::JoinSet::new();
-    if mode == "trickle" {
+    if mode == Mode::Trickle {
         let (started, mut started_rx) = tokio::sync::mpsc::channel::<()>(n);
         for mut stream in background.drain(..) {
             let started = started.clone();
@@ -286,10 +385,7 @@ async fn one_run(
         }
         drop(started);
         for _ in 1..n {
-            started_rx
-                .recv()
-                .await
-                .ok_or("a trickling connection ended early")?;
+            started_rx.recv().await.ok_or(ScaleFault::TrickleEnded)?;
         }
     }
 
@@ -327,45 +423,30 @@ async fn one_run(
     for mut stream in streams {
         transfers.spawn(async move {
             if upload {
-                stream
-                    .write_all(&header(b'U', bytes))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                stream.write_all(&header(b'U', bytes)).await?;
                 let buffer = vec![0u8; CHUNK];
                 let mut left = bytes;
                 while left > 0 {
                     let take = left.min(CHUNK as u64) as usize;
-                    stream
-                        .write_all(&buffer[..take])
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    stream.write_all(&buffer[..take]).await?;
                     left -= take as u64;
                 }
-                stream.flush().await.map_err(|error| error.to_string())?;
+                stream.flush().await?;
                 let mut ack = [0u8; 1];
-                stream
-                    .read_exact(&mut ack)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                stream.read_exact(&mut ack).await?;
             } else {
-                stream
-                    .write_all(&header(b'D', bytes))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                stream.write_all(&header(b'D', bytes)).await?;
                 let mut buffer = vec![0u8; CHUNK];
                 let mut got = 0u64;
                 while got < bytes {
-                    let read = stream
-                        .read(&mut buffer)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    let read = stream.read(&mut buffer).await?;
                     if read == 0 {
-                        return Err(format!("stream ended after {got} of {bytes} bytes"));
+                        return Err(ScaleFault::StreamEnded { got, bytes });
                     }
                     got += read as u64;
                 }
             }
-            Ok::<_, String>(stream)
+            Ok::<_, ScaleFault>(stream)
         });
     }
     let mut finished = Vec::new();

@@ -3,10 +3,10 @@ use std::{convert::TryFrom, sync::Arc};
 use bytes::Buf;
 use http::{Request, StatusCode};
 
-use tokio::sync::mpsc::UnboundedSender;
 #[cfg(feature = "tracing")]
 use tracing::instrument;
 
+use crate::error::ErrorCause;
 use crate::{
     connection::{self},
     error::{
@@ -20,7 +20,7 @@ use crate::{
         headers::Header,
     },
     qpack,
-    quic::{self, SendStream, StreamId},
+    quic::{self, SendStream},
     shared_state::{ConnectionState, SharedState},
 };
 
@@ -36,7 +36,8 @@ where
     #[doc(hidden)]
     // TODO: make this private
     pub frame_stream: FrameStream<C::BidiStream, B>,
-    pub(super) request_end_send: UnboundedSender<StreamId>,
+    // Tells the connection that the request is over, whenever the last owner drops it
+    pub(super) request_end: Arc<RequestEnd>,
     pub(super) send_grease_frame: bool,
     pub(super) max_field_section_size: u64,
     pub(super) shared: Arc<SharedState>,
@@ -96,7 +97,7 @@ where
                 self.frame_stream.reset(Code::H3_REQUEST_INCOMPLETE.value());
                 return Err(StreamError::StreamError {
                     code: Code::H3_REQUEST_INCOMPLETE,
-                    reason: "stream terminated without headers".to_string(),
+                    reason: ErrorCause::NoRequestHeaders,
                 });
             }
 
@@ -116,7 +117,7 @@ where
                 return Err(
                     self.handle_connection_error_on_stream(InternalConnectionError::new(
                         Code::H3_FRAME_UNEXPECTED,
-                        "first request frame is not headers".to_string(),
+                        ErrorCause::RequestNotHeaders,
                     )),
                 );
             }
@@ -135,17 +136,14 @@ where
                 return Err(
                     self.handle_connection_error_on_stream(InternalConnectionError {
                         code: Code::QPACK_DECOMPRESSION_FAILED,
-                        message: "Failed to decode headers".to_string(),
+                        cause: ErrorCause::DecodeHeaders,
                     }),
                 );
             }
         };
 
         let request_stream = RequestStream {
-            request_end: Arc::new(RequestEnd {
-                request_end: self.request_end_send.clone(),
-                stream_id: self.frame_stream.send_id(),
-            }),
+            request_end: self.request_end,
             inner: connection::RequestStream::new(
                 self.frame_stream,
                 self.max_field_section_size,
@@ -235,7 +233,7 @@ where
 
                 return Err(StreamError::StreamError {
                     code: error_code,
-                    reason: format!("Malformed request with error: {}", err),
+                    reason: ErrorCause::MalformedRequest(Arc::new(err)),
                 });
             }
         };

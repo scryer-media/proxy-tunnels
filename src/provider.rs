@@ -68,9 +68,10 @@ pub trait TunnelProvider: Send + Sync {
 /// observations to the caller, which owns the ledgers that async flows drain.
 /// This is the same convention the challenge-solver health path established.
 pub trait TunnelObserver: Send + Sync {
-    /// A connection through the tunnel failed. `message` is already
-    /// operator-facing and free of secrets.
-    fn tunnel_dial_failed(&self, proxy_config_id: &str, message: &str);
+    /// A connection through the tunnel failed. The observer derives its own
+    /// text from `error`, whose `Display` is operator-facing; the error
+    /// carries no secrets.
+    fn tunnel_dial_failed(&self, proxy_config_id: &str, error: &TunnelError);
 
     /// A connection through the tunnel succeeded.
     fn tunnel_dial_succeeded(&self, proxy_config_id: &str);
@@ -96,7 +97,7 @@ pub trait TunnelObserver: Send + Sync {
 pub struct NoopTunnelObserver;
 
 impl TunnelObserver for NoopTunnelObserver {
-    fn tunnel_dial_failed(&self, _proxy_config_id: &str, _message: &str) {}
+    fn tunnel_dial_failed(&self, _proxy_config_id: &str, _error: &TunnelError) {}
     fn tunnel_dial_succeeded(&self, _proxy_config_id: &str) {}
     fn host_key_pinned(&self, _proxy_config_id: &str, _fingerprint: &str) {}
 }
