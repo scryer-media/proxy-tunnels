@@ -204,6 +204,8 @@ pub enum LostCause {
     ExecUnanswered,
     #[error("the server did not answer the exec request in time")]
     ExecSilent,
+    #[error("the server sent too much output before it answered the exec request")]
+    ExecFlooded,
     #[error("the server did not answer the tcpip-forward request in time")]
     ForwardSilent,
     #[error("the command was abandoned")]

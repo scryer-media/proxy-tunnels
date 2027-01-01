@@ -23,6 +23,27 @@ use crate::endpoint::DatagramSocket;
 use crate::error::TunnelError;
 use crate::wireguard::stack::StackShared;
 
+/// Why a datagram could not be received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum UdpFault {
+    /// Every later receive fails the same way.
+    #[error("the tunnel has stopped")]
+    Stopped,
+    /// That datagram is gone; the next receive takes the one after it.
+    #[error("the datagram did not fit in the supplied buffer")]
+    Truncated,
+}
+
+impl From<UdpFault> for io::Error {
+    fn from(fault: UdpFault) -> Self {
+        let kind = match fault {
+            UdpFault::Stopped => io::ErrorKind::BrokenPipe,
+            UdpFault::Truncated => io::ErrorKind::InvalidData,
+        };
+        Self::new(kind, fault)
+    }
+}
+
 /// A UDP socket bound inside the tunnel.
 pub struct WgUdpSocket {
     shared: Arc<StackShared>,
@@ -120,7 +141,7 @@ impl WgUdpSocket {
             let (progressed, outcome) = self.shared.peek_stack(|stack| {
                 let before = sent;
                 if self.shared.is_stopped() {
-                    return (false, Poll::Ready(Err(stopped())));
+                    return (false, Poll::Ready(Err(UdpFault::Stopped.into())));
                 }
                 let socket = stack.sockets_mut().get_mut::<udp::Socket>(handle);
                 while let Some(datagram) = datagrams.get(sent) {
@@ -158,15 +179,24 @@ impl WgUdpSocket {
 
     /// Receive one datagram, returning how much was written and who sent it.
     ///
-    /// A datagram larger than `data` is truncated, exactly as a real socket
-    /// truncates it.
+    /// A datagram larger than `data` is dropped and reported as
+    /// [`io::ErrorKind::InvalidData`]; the socket goes on receiving.
     pub async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.recv_datagram(data).await.map_err(io::Error::from)
+    }
+
+    /// [`WgUdpSocket::recv_from`], for a caller that goes on after a datagram
+    /// too large for its buffer and ends with the tunnel.
+    pub(crate) async fn recv_datagram(
+        &self,
+        data: &mut [u8],
+    ) -> Result<(usize, SocketAddr), UdpFault> {
         let handle = self.handle;
         let _receiving = self.recv_lock.lock().await;
         std::future::poll_fn(|context| {
             self.shared.peek_stack(|stack| {
                 if self.shared.is_stopped() {
-                    return Poll::Ready(Err(stopped()));
+                    return Poll::Ready(Err(UdpFault::Stopped));
                 }
                 let socket = stack.sockets_mut().get_mut::<udp::Socket>(handle);
                 match socket.recv_slice(data) {
@@ -178,20 +208,12 @@ impl WgUdpSocket {
                         socket.register_recv_waker(context.waker());
                         Poll::Pending
                     }
-                    Err(udp::RecvError::Truncated) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the datagram did not fit in the supplied buffer",
-                    ))),
+                    Err(udp::RecvError::Truncated) => Poll::Ready(Err(UdpFault::Truncated)),
                 }
             })
         })
         .await
     }
-}
-
-/// The error every operation on a socket of a stopped tunnel returns.
-fn stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "the tunnel has stopped")
 }
 
 #[async_trait::async_trait]

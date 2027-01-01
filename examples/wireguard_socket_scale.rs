@@ -77,6 +77,96 @@ fn peer_key() -> [u8; 32] {
     test_key(40)
 }
 
+/// Connections the source serves at once: as many as one tunnel holds.
+const MAX_SOURCE_CONNECTIONS: usize = proxy_tunnels::MAX_MAX_SOCKETS;
+/// Longest a connection may stay without a header. The idle ones never send
+/// one and last as long as their run, so this is past the bound on a run.
+const HEADER_WAIT: Duration = Duration::from_secs(2 * RUN_BOUND.as_secs());
+/// Longest the source waits for one read or write of a transfer to move. A
+/// loopback transfer moves many times a second.
+const TRANSFER_IDLE: Duration = Duration::from_secs(60);
+/// Pause after a failed accept, so a lack of descriptors is not retried in a
+/// busy loop.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
+/// Serve every connection `source` accepts until the task is dropped, which
+/// ends them all.
+async fn serve_source(source: tokio::net::TcpListener) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        while connections.try_join_next().is_some() {}
+        if connections.len() >= MAX_SOURCE_CONNECTIONS {
+            connections.join_next().await;
+            continue;
+        }
+        match source.accept().await {
+            Ok((connection, _)) => {
+                connections.spawn(serve_connection(connection));
+            }
+            Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
+        }
+    }
+}
+
+/// What `transfer` moved, or `None` once it failed or stayed idle past
+/// [`TRANSFER_IDLE`].
+async fn moved<T>(transfer: impl Future<Output = std::io::Result<T>>) -> Option<T> {
+    tokio::time::timeout(TRANSFER_IDLE, transfer)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Send `length` bytes and close.
+async fn send_bytes(connection: &mut tokio::net::TcpStream, length: u64) -> Option<()> {
+    let buffer = vec![0u8; CHUNK];
+    let mut left = length;
+    while left > 0 {
+        let take = left.min(CHUNK as u64) as usize;
+        moved(connection.write_all(&buffer[..take])).await?;
+        left -= take as u64;
+    }
+    moved(connection.shutdown()).await
+}
+
+/// Read `length` bytes and answer one.
+async fn take_bytes(connection: &mut tokio::net::TcpStream, length: u64) -> Option<()> {
+    let mut buffer = vec![0u8; CHUNK];
+    let mut left = length;
+    while left > 0 {
+        match moved(connection.read(&mut buffer)).await? {
+            0 => return None,
+            read => left = left.saturating_sub(read as u64),
+        }
+    }
+    moved(connection.write_all(b"k")).await
+}
+
+/// Send [`TRICKLE_BYTES`] every [`TRICKLE_EVERY`] until the connection goes
+/// away.
+async fn trickle(connection: &mut tokio::net::TcpStream) -> Option<()> {
+    let mut tick = tokio::time::interval(TRICKLE_EVERY);
+    loop {
+        tick.tick().await;
+        moved(connection.write_all(&[0; TRICKLE_BYTES])).await?;
+    }
+}
+
+async fn serve_connection(mut connection: tokio::net::TcpStream) {
+    let mut header = [0u8; 9];
+    let asked = tokio::time::timeout(HEADER_WAIT, connection.read_exact(&mut header)).await;
+    if !matches!(asked, Ok(Ok(_))) {
+        return;
+    }
+    let [kind, length @ ..] = header;
+    let length = u64::from_be_bytes(length);
+    let _ = match kind {
+        b'D' => send_bytes(&mut connection, length).await,
+        b'U' => take_bytes(&mut connection, length).await,
+        _ => trickle(&mut connection).await,
+    };
+}
+
 /// The far side: one test peer whose TCP service forwards to a loopback
 /// source. The source reads a 9-byte header: `D` and a length sends that many
 /// bytes and closes, `U` and a length reads that many and answers one byte,
@@ -86,54 +176,7 @@ fn peer_key() -> [u8; 32] {
 async fn peer() -> Result<(), Error> {
     let source = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let source_addr = source.local_addr()?;
-    tokio::spawn(async move {
-        while let Ok((mut connection, _)) = source.accept().await {
-            tokio::spawn(async move {
-                let mut header = [0u8; 9];
-                if connection.read_exact(&mut header).await.is_err() {
-                    return;
-                }
-                let length = u64::from_be_bytes(header[1..].try_into().expect("eight bytes"));
-                let mut buffer = vec![0u8; CHUNK];
-                match header[0] {
-                    b'D' => {
-                        let mut left = length;
-                        while left > 0 {
-                            let take = left.min(CHUNK as u64) as usize;
-                            if connection.write_all(&buffer[..take]).await.is_err() {
-                                return;
-                            }
-                            left -= take as u64;
-                        }
-                        let _ = connection.shutdown().await;
-                    }
-                    b'U' => {
-                        let mut left = length;
-                        while left > 0 {
-                            match connection.read(&mut buffer).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(read) => left = left.saturating_sub(read as u64),
-                            }
-                        }
-                        let _ = connection.write_all(b"k").await;
-                    }
-                    _ => {
-                        let mut tick = tokio::time::interval(TRICKLE_EVERY);
-                        loop {
-                            tick.tick().await;
-                            if connection
-                                .write_all(&buffer[..TRICKLE_BYTES])
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
+    tokio::spawn(serve_source(source));
     // The far side must hold every connection the client opens; the
     // library's default cap (256) would refuse the 257th.
     let peer = WireGuardTestPeer::start_for_downloads_with_sockets(

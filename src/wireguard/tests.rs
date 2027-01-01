@@ -1455,14 +1455,22 @@ enum RelayPasses {
 /// handshake initiation reached it.
 ///
 /// While an initiation it passed waits for the peer's handshake response,
-/// the relay holds the paused clock still (a running blocking task stops it
-/// from advancing), so the answer arrives at the moment it was sent on the
-/// tokio clock however long the peer took on the real one.
+/// the relay holds the paused clock still (a [`ClockHold`]), so the answer
+/// arrives at the moment it was sent on the tokio clock however long the peer
+/// took on the real one.
+///
+/// The relay's port is open to every local program, so it takes only
+/// datagrams shaped like WireGuard messages, and a sender becomes the client
+/// by its first handshake initiation.
 struct InitiationRelay {
     address: SocketAddr,
     initiations: Arc<Mutex<Vec<tokio::time::Instant>>>,
     task: tokio::task::JoinHandle<()>,
 }
+
+/// Most initiations the relay holds the clock for at once: the bring-up's own
+/// and its two resends, and gotatun's retry.
+const MAX_INITIATION_HOLDS: usize = 4;
 
 impl InitiationRelay {
     async fn start(peer: SocketAddr, dropped: usize) -> Self {
@@ -1477,11 +1485,10 @@ impl InitiationRelay {
         let initiations = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&initiations);
         let opened = tokio::time::Instant::now();
-        // Rung once for each datagram the peer sends back; dropped with the
-        // task, which frees any hold still waiting.
-        let (answered, answers) = std::sync::mpsc::channel::<()>();
-        let answers = Arc::new(Mutex::new(answers));
         let task = tokio::spawn(async move {
+            // One per passed initiation still unanswered; dropped with the
+            // task.
+            let mut holds = std::collections::VecDeque::new();
             let mut client = None;
             let mut buffer = vec![0u8; 65_536];
             loop {
@@ -1489,9 +1496,17 @@ impl InitiationRelay {
                     return;
                 };
                 let datagram = &buffer[..read];
+                if !from.ip().is_loopback() || !crate::wireguard::is_wireguard_message(datagram) {
+                    continue;
+                }
                 if from != peer {
-                    client = Some(from);
-                    let initiation = datagram.first() == Some(&1);
+                    let initiation = datagram[0] == 1;
+                    // A client that binds a new socket handshakes from it.
+                    if initiation {
+                        client = Some(from);
+                    } else if client != Some(from) {
+                        continue;
+                    }
                     let mut count = 0;
                     if initiation {
                         let mut seen = seen.lock().expect("initiations");
@@ -1517,11 +1532,8 @@ impl InitiationRelay {
                     if !pass {
                         continue;
                     }
-                    if initiation {
-                        let answers = Arc::clone(&answers);
-                        tokio::task::spawn_blocking(move || {
-                            let _ = answers.lock().expect("answers").recv();
-                        });
+                    if initiation && holds.len() < MAX_INITIATION_HOLDS {
+                        holds.push_back(ClockHold::new());
                     }
                     let _ = socket.send_to(datagram, peer).await;
                     continue;
@@ -1530,8 +1542,8 @@ impl InitiationRelay {
                     let _ = socket.send_to(datagram, client).await;
                     // Only a handshake response answers an initiation; the
                     // peer's other datagrams must not free a later hold.
-                    if datagram.first() == Some(&2) {
-                        let _ = answered.send(());
+                    if datagram[0] == 2 {
+                        holds.pop_front();
                     }
                 }
             }
@@ -2027,6 +2039,34 @@ async fn a_silent_destination_after_an_answer_through_the_tunnel_costs_no_handsh
     assert_eq!(peer.dns_queries(), vec!["silent.tunnel.test".to_string()]);
     assert!(Arc::ptr_eq(&current_tunnel(&provider).await, &tunnel));
     assert_eq!(tunnel.engine.handshakes(), handshakes, "no new handshake");
+    assert_eq!(relay.initiations().len(), 1, "only the bring-up's");
+    provider.shutdown().await;
+}
+
+/// Datagrams another local program sends the relay are not taken for the
+/// client's: they count as no initiation, hold no clock, and do not turn the
+/// peer's answers away from the client.
+#[tokio::test(start_paused = true)]
+async fn the_relay_ignores_a_stranger_s_datagrams() {
+    let echo = UdpEcho::start().await;
+    let peer = echo_peer(&echo, &[]).await;
+    let relay = InitiationRelay::start(peer.endpoint(), 0).await;
+    let spec = relayed_spec(&peer, &relay, "proxy-stranger");
+    let provider = WireGuardTunnelProvider::new(spec, Arc::new(NoopTunnelObserver));
+    let socket = provider.bind_datagrams(0).await.expect("bind");
+
+    let stranger = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+    // A bare type byte, an empty datagram, and a well-formed data message.
+    let mut data = [0u8; 32];
+    data[0] = 4;
+    for datagram in [&[1][..], &[], &data] {
+        stranger
+            .send_to(datagram, relay.address)
+            .expect("the relay's port is open");
+    }
+
+    // Queued behind the stranger's, so the relay has seen those by then.
+    assert_eq!(echoed(&socket, b"still here").await, b"still here");
     assert_eq!(relay.initiations().len(), 1, "only the bring-up's");
     provider.shutdown().await;
 }

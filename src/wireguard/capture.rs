@@ -51,8 +51,9 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    /// Start a capture into `path`, replacing any file there. The file is
-    /// opened on the writer's thread; a path that cannot be written is logged
+    /// Start a capture into `path`, replacing any file there: a new file that
+    /// only the owner may read takes the name, and a link there is replaced,
+    /// not followed. The file is opened on the writer's thread; a path that cannot be written is logged
     /// and the tunnel runs without a capture. `tunnel` is for log lines only.
     pub(crate) fn start(path: PathBuf, tunnel: &str) -> Option<Self> {
         let (records, queue) = sync_channel(QUEUE_DEPTH);
@@ -121,16 +122,55 @@ impl Capture {
     }
 }
 
+/// Names tried for a new capture file before giving up: a few more than runs
+/// that reused this process id and were killed before the rename leave.
+#[cfg(unix)]
+const NEW_FILE_ATTEMPTS: u32 = 16;
+
 /// Only the owner may read the file: it names every peer of the tunnel.
+///
+/// The file is always a new one, renamed over `path`. A file already there
+/// keeps its own permissions and readers, so it is never written to.
+#[cfg(unix)]
 fn open(path: &std::path::Path) -> io::Result<File> {
-    let mut options = File::options();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let fresh = path.with_file_name(format!(
+            ".wg-capture.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // `create_new` refuses a link as it refuses any other file there.
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&fresh)
+        {
+            Ok(file) => {
+                if let Err(error) = std::fs::rename(&fresh, path) {
+                    let _ = std::fs::remove_file(&fresh);
+                    return Err(error);
+                }
+                return Ok(file);
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && attempts < NEW_FILE_ATTEMPTS => {
+            }
+            Err(error) => return Err(error),
+        }
     }
-    options.open(path)
+}
+
+#[cfg(not(unix))]
+fn open(path: &std::path::Path) -> io::Result<File> {
+    File::create(path)
 }
 
 fn write_all(mut out: impl Write, queue: &Receiver<Record>) -> io::Result<()> {
@@ -170,19 +210,28 @@ fn write_record(out: &mut impl Write, record: &Record) -> io::Result<()> {
 
 /// How much of `packet` is headers: the IP header, then a TCP header with its
 /// options, or a UDP header and [`UDP_PAYLOAD_HEAD`] bytes. For any other
-/// protocol, and for a packet that does not parse, the IP header alone.
+/// protocol, for an IPv4 fragment after the first, which carries payload where
+/// a transport header would be, and for a packet that does not parse, the IP
+/// header alone.
 pub(crate) fn headers_length(packet: &[u8]) -> usize {
     const TCP: u8 = 6;
     const UDP: u8 = 17;
+    /// The fragment offset within the IPv4 flags and offset field.
+    const FRAGMENT_OFFSET: u16 = 0x1fff;
 
-    let (ip, protocol) = match packet.first().map(|first| first >> 4) {
-        Some(4) if packet.len() >= 20 => (usize::from(packet[0] & 0x0f) * 4, packet[9]),
+    let (ip, protocol, later_fragment) = match packet.first().map(|first| first >> 4) {
+        Some(4) if packet.len() >= 20 => (
+            usize::from(packet[0] & 0x0f) * 4,
+            packet[9],
+            u16::from_be_bytes([packet[6], packet[7]]) & FRAGMENT_OFFSET != 0,
+        ),
         // An extension header is "any other protocol": its length is not read.
-        Some(6) if packet.len() >= 40 => (40, packet[6]),
+        Some(6) if packet.len() >= 40 => (40, packet[6], false),
         _ => return packet.len().min(20),
     };
     let ip = ip.clamp(20, 60).min(packet.len());
     let transport = match protocol {
+        _ if later_fragment => 0,
         TCP => match packet.get(ip + 12) {
             Some(offset) => (usize::from(offset >> 4) * 4).clamp(20, 60),
             None => 0,
@@ -244,6 +293,108 @@ mod tests {
         assert_eq!(headers_length(&[0x45, 0, 0]), 3);
         assert_eq!(headers_length(&[0xff; 200]), 20);
         assert_eq!(headers_length(&[]), 0);
+    }
+
+    #[test]
+    fn a_later_ipv4_fragment_keeps_its_ip_header_only() {
+        for protocol in [6, 17] {
+            let mut later = ipv4(protocol, &[0xff; 500]);
+            later[6..8].copy_from_slice(&1_u16.to_be_bytes());
+            assert_eq!(headers_length(&later), 20);
+            // The same with "more fragments" set.
+            later[6..8].copy_from_slice(&(0x2000_u16 | 185).to_be_bytes());
+            assert_eq!(headers_length(&later), 20);
+        }
+
+        // The first fragment has the transport header, and so does a packet
+        // that only carries "don't fragment".
+        for flags in [0x2000_u16, 0x4000] {
+            let mut first = ipv4(17, &[0; 500]);
+            first[6..8].copy_from_slice(&flags.to_be_bytes());
+            assert_eq!(headers_length(&first), 20 + 8 + 20);
+            let mut first = ipv4(6, &tcp(32, 1400));
+            first[6..8].copy_from_slice(&flags.to_be_bytes());
+            assert_eq!(headers_length(&first), 20 + 32);
+        }
+    }
+
+    /// A directory of its own, so the test sees everything a capture leaves.
+    #[cfg(unix)]
+    fn own_directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "proxy-tunnels-capture-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).expect("a new directory");
+        directory
+    }
+
+    #[cfg(unix)]
+    fn names_in(directory: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(directory)
+            .expect("the directory is readable")
+            .map(|entry| {
+                let name = entry.expect("an entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A file others may read, and may already have open, is not written to:
+    /// the capture takes its name with a new file.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_replaces_a_readable_file_with_a_private_one() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = own_directory("replaces");
+        let path = directory.join("tunnel.pcap");
+        std::fs::write(&path, b"old").expect("the old file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("readable by others");
+        let mut reader = File::open(&path).expect("a reader of the old file");
+
+        let capture = Capture::start(path.clone(), "test").expect("the writer starts");
+        capture.note(&ipv4(17, &[0; 8]));
+        capture.finish();
+
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).expect("the old file");
+        assert_eq!(seen, b"old");
+        let mode = std::fs::metadata(&path)
+            .expect("the capture is on disk")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let file = std::fs::read(&path).expect("the capture is on disk");
+        assert_eq!(file[..4], 0xa1b2_c3d4_u32.to_le_bytes());
+        assert_eq!(names_in(&directory), ["tunnel.pcap"]);
+        std::fs::remove_dir_all(&directory).expect("the directory is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_replaces_a_link_and_leaves_its_target_alone() {
+        let directory = own_directory("link");
+        let path = directory.join("tunnel.pcap");
+        let target = directory.join("target");
+        std::fs::write(&target, b"untouched").expect("the link's target");
+        std::os::unix::fs::symlink(&target, &path).expect("the link");
+
+        let capture = Capture::start(path.clone(), "test").expect("the writer starts");
+        capture.finish();
+
+        assert_eq!(std::fs::read(&target).expect("the target"), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("the capture is on disk")
+                .is_file()
+        );
+        assert_eq!(names_in(&directory), ["target", "tunnel.pcap"]);
+        std::fs::remove_dir_all(&directory).expect("the directory is removed");
     }
 
     #[test]

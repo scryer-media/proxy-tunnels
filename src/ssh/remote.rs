@@ -55,6 +55,15 @@ use crate::provider::TunnelStream;
 /// this is at most 256 KiB per stream on top of russh's own channel buffer.
 const OUTPUT_QUEUE_BUFFERS: usize = 8;
 
+/// Messages held while the server has not answered the exec request yet: a
+/// full queue for each of the two output streams, and as many again for the
+/// control messages between them.
+pub(super) const EARLY_MESSAGES_MAX: usize = 4 * OUTPUT_QUEUE_BUFFERS;
+
+/// Output bytes held while the server has not answered the exec request yet:
+/// what the two output queues hold once it has, at 32 KiB per buffer.
+pub(super) const EARLY_BYTES_MAX: usize = 2 * OUTPUT_QUEUE_BUFFERS * 32 * 1024;
+
 /// Inbound connections a forward may hold that its owner has not accepted
 /// yet. A connection beyond that is refused, as a full listen backlog would.
 const FORWARD_BACKLOG: usize = 16;
@@ -343,7 +352,7 @@ impl RemoteCommand {
     pub(super) fn start(
         read: ChannelReadHalf,
         write: ChannelWriteHalf<client::Msg>,
-        early: Vec<ChannelMsg>,
+        early: EarlyMessages,
         endpoint: Endpoint,
     ) -> Self {
         let runtime = tokio::runtime::Handle::current();
@@ -354,7 +363,7 @@ impl RemoteCommand {
         let (closing, closed_here) = watch::channel(false);
         runtime.spawn(pump(
             read,
-            early,
+            early.messages,
             Outputs {
                 stdout: Some(stdout_tx),
                 stderr: Some(stderr_tx),
@@ -668,6 +677,35 @@ pub struct ForwardedConnection {
     pub originator_address: String,
     /// The connecting peer's port, as the server reported it.
     pub originator_port: u16,
+}
+
+/// What the server sent on a command's channel before it answered the exec
+/// request, in order, within [`EARLY_MESSAGES_MAX`] and [`EARLY_BYTES_MAX`].
+#[derive(Default)]
+pub(super) struct EarlyMessages {
+    messages: Vec<ChannelMsg>,
+    bytes: usize,
+}
+
+/// The server sent more before its answer than [`EarlyMessages`] holds.
+#[derive(Debug)]
+pub(super) struct EarlyOverflow;
+
+impl EarlyMessages {
+    /// Hold `message`, or refuse it when it would pass either bound.
+    pub(super) fn push(&mut self, message: ChannelMsg) -> Result<(), EarlyOverflow> {
+        let length = match &message {
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => data.len(),
+            _ => 0,
+        };
+        let bytes = self.bytes.saturating_add(length);
+        if self.messages.len() >= EARLY_MESSAGES_MAX || bytes > EARLY_BYTES_MAX {
+            return Err(EarlyOverflow);
+        }
+        self.bytes = bytes;
+        self.messages.push(message);
+        Ok(())
+    }
 }
 
 /// The handler half: route an inbound `forwarded-tcpip` channel to its
@@ -1070,9 +1108,7 @@ mod session_tests {
     use super::*;
     use crate::provider::NoopTunnelObserver;
     use crate::ssh::SshTunnelProvider;
-    use crate::test_support::{
-        CommandOutcome, FinishedCommand, SshServerDouble, SshServerOptions, spec_for,
-    };
+    use crate::test_support::{CommandOutcome, FinishedCommand, SshServerDouble, SshServerOptions};
 
     /// A failure bound only: every wait below is on a condition, and a
     /// correct run finishes far inside it on a loaded machine.
@@ -1086,10 +1122,8 @@ mod session_tests {
 
     async fn start(options: SshServerOptions) -> (SshServerDouble, SshTunnelProvider) {
         let server = SshServerDouble::start(options).await;
-        let provider = SshTunnelProvider::new(
-            spec_for("ssh-exec", &server.host(), server.port()),
-            Arc::new(NoopTunnelObserver),
-        );
+        let provider =
+            SshTunnelProvider::new(server.spec("ssh-exec"), Arc::new(NoopTunnelObserver));
         (server, provider)
     }
 

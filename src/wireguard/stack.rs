@@ -3730,6 +3730,126 @@ mod link_tests {
         );
     }
 
+    /// A DNS query for `name`'s IPv4 addresses.
+    fn dns_query(name: &str) -> Vec<u8> {
+        let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        query
+    }
+
+    /// A datagram larger than the test peer's resolver reads costs that
+    /// datagram only: the resolver answers the query after it.
+    #[tokio::test]
+    async fn the_test_resolver_goes_on_after_an_oversized_datagram() {
+        let pair = pair_of(
+            StackConfig {
+                mtu: 3000,
+                ..config("10.9.0.1/24")
+            },
+            StackConfig {
+                mtu: 3000,
+                ..config("10.9.0.2/24")
+            },
+        );
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolver = pair.far.bind_udp(53).unwrap();
+        let client = pair.near.bind_udp(0).unwrap();
+        let to = SocketAddr::new(FAR.ip(), 53);
+        // Both are queued before the resolver reads either.
+        client.send_to(&[0; 2000], to).await.unwrap();
+        client
+            .send_to(&dns_query("origin.tunnel.test"), to)
+            .await
+            .unwrap();
+        let serving = tokio::spawn(crate::wireguard::test_peer::serve_dns_on(
+            resolver,
+            HashMap::from([(
+                "origin.tunnel.test".to_string(),
+                vec!["10.9.0.2".parse().unwrap()],
+            )]),
+            Arc::clone(&queries),
+        ));
+
+        let mut answer = [0; 512];
+        let (read, from) = client.recv_from(&mut answer).await.unwrap();
+        assert_eq!(from, to);
+        assert!(answer[..read].ends_with(&[10, 9, 0, 2]));
+        assert_eq!(*queries.lock().unwrap(), ["origin.tunnel.test"]);
+        serving.abort();
+    }
+
+    /// The two ends of a receive are told apart by type: one datagram that
+    /// did not fit, and the tunnel's stop.
+    #[tokio::test]
+    async fn an_oversized_datagram_is_told_apart_from_a_stopped_tunnel() {
+        use crate::wireguard::udp::UdpFault;
+
+        let pair = pair();
+        let bound = pair.far.bind_udp(6881).unwrap();
+        let sender = pair.near.bind_udp(0).unwrap();
+        let to = SocketAddr::new(FAR.ip(), 6881);
+        sender.send_to(b"too long", to).await.unwrap();
+        sender.send_to(b"fits", to).await.unwrap();
+
+        let mut heard = [0u8; 4];
+        assert_eq!(
+            bound.recv_datagram(&mut heard).await,
+            Err(UdpFault::Truncated)
+        );
+        let (read, _) = bound.recv_datagram(&mut heard).await.unwrap();
+        assert_eq!(&heard[..read], b"fits");
+
+        sender.send_to(b"too long", to).await.unwrap();
+        let error = bound.recv_from(&mut heard).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::io::Error::from(UdpFault::Stopped).kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    /// The test peer's relay carries a bounded number of sources; an idle
+    /// one gives way to a new one, and one whose answers ended is opened
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn the_test_relay_bounds_its_associations() {
+        use crate::wireguard::test_peer::{
+            MAX_RELAY_ASSOCIATIONS, RELAY_ASSOCIATION_IDLE, RelayAssociations,
+        };
+
+        let pair = paused_pair();
+        let inside = Arc::new(pair.far.bind_udp(0).unwrap());
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        let source = |index: usize| SocketAddr::new("10.9.0.1".parse().unwrap(), index as u16 + 1);
+
+        let mut relay = RelayAssociations::default();
+        for index in 0..MAX_RELAY_ASSOCIATIONS {
+            assert!(
+                relay
+                    .socket_for(source(index), target, &inside)
+                    .await
+                    .is_some()
+            );
+        }
+        let refused = source(MAX_RELAY_ASSOCIATIONS);
+        assert!(relay.socket_for(refused, target, &inside).await.is_none());
+        assert_eq!(relay.len(), MAX_RELAY_ASSOCIATIONS);
+
+        relay.end_answers_of(source(0)).await;
+        assert_eq!(relay.len(), MAX_RELAY_ASSOCIATIONS - 1);
+        assert!(relay.socket_for(source(0), target, &inside).await.is_some());
+
+        tokio::time::advance(RELAY_ASSOCIATION_IDLE).await;
+        assert!(relay.socket_for(source(1), target, &inside).await.is_some());
+        assert!(relay.socket_for(refused, target, &inside).await.is_some());
+        assert_eq!(relay.len(), 2, "only the two in use are left");
+    }
+
     /// A UDP port is held by one socket at a time: a second bind there is
     /// refused, the port is free again once its socket is dropped, and a
     /// port chosen for `0` skips one a named bind holds.

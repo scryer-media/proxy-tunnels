@@ -24,9 +24,76 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{KeypairData, MlDsa44Ed25519Keypair};
-use russh::keys::{HashAlg, PrivateKey};
+use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelOpenFailure, Sig};
+
+/// Entries each recorded history keeps, oldest dropped first: far more than a
+/// test run makes, so a test that compares a whole history sees all of it.
+pub(crate) const HISTORY_ENTRIES: usize = 4096;
+
+/// Text bytes each recorded history keeps: an average of 256 per entry.
+pub(crate) const HISTORY_BYTES: usize = 1024 * 1024;
+
+/// Longest recorded command, host or request text: longer than any a test
+/// sends, and short enough that one peer's text cannot fill a history.
+pub(crate) const HISTORY_TEXT_MAX: usize = 4096;
+
+/// `text`, cut at a character boundary to at most [`HISTORY_TEXT_MAX`] bytes.
+pub(crate) fn preview(text: &str) -> String {
+    text[..text.floor_char_boundary(HISTORY_TEXT_MAX)].to_string()
+}
+
+/// Add `entry` to a history, then drop the oldest entries until it is within
+/// [`HISTORY_ENTRIES`] and [`HISTORY_BYTES`], `text_bytes` being the text an
+/// entry holds.
+pub(crate) fn remember<T>(history: &mut Vec<T>, entry: T, text_bytes: impl Fn(&T) -> usize) {
+    history.push(entry);
+    let mut bytes: usize = history.iter().map(&text_bytes).sum();
+    let mut dropped = 0;
+    while history.len() - dropped > HISTORY_ENTRIES || bytes > HISTORY_BYTES {
+        bytes -= text_bytes(&history[dropped]);
+        dropped += 1;
+    }
+    history.drain(..dropped);
+}
+
+/// SSH connections the double serves at once; a further one is dropped.
+/// Consumers' suites open a few dozen.
+const MAX_CONNECTIONS: usize = 256;
+
+/// Session channels one connection may hold before it gives each a command,
+/// and `direct-tcpip` opens it may leave unanswered. A client opens one at a
+/// time.
+const MAX_PENDING_CHANNELS: usize = 64;
+
+/// Remote forwards one connection may hold open. Tests open up to a few.
+const MAX_FORWARDS_PER_CONNECTION: usize = 16;
+
+/// Remote forwards the double holds open over all its connections: four
+/// connections at their own limit.
+const MAX_FORWARDS: usize = 64;
+
+/// Forwarded connections one SSH connection carries at once, counting those
+/// whose channel the client has not confirmed: four times the backlog a
+/// client's forward keeps.
+const MAX_FORWARDED_CONNECTIONS: usize = 64;
+
+/// How long a client may take to answer a forwarded channel open: the
+/// request timeout of [`spec_for`].
+const CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a connection stays after its SSH session ended, for the client
+/// to read the last of it and close: the same as an open channel's answer.
+const LINK_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// HTTP exchanges [`TunnelledOrigin`] serves at once; further connections
+/// wait in the listen backlog. Tests make a few at a time.
+const MAX_ORIGIN_EXCHANGES: usize = 256;
+
+/// How long one exchange with [`TunnelledOrigin`] may take. A loopback
+/// exchange ends in milliseconds; a client that never asks is let go.
+const ORIGIN_EXCHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Host key the double presents. Its fingerprint is
 /// [`HOST_KEY_FINGERPRINT`].
@@ -154,9 +221,11 @@ pub struct SshServerOptions {
     pub additional_host_key_pems: Vec<&'static str>,
     /// The only username accepted.
     pub username: String,
-    /// Accepted password, if password auth is allowed.
+    /// Accepted password, if password auth is allowed. Never accepted by a
+    /// double that runs commands; see `allow_exec`.
     pub password: Option<String>,
     /// Accepted public key (given as its private PEM), if key auth is allowed.
+    /// Not used by a double that runs commands; see `allow_exec`.
     pub authorized_key_pem: Option<&'static str>,
     /// When true, every `direct-tcpip` request is refused.
     pub refuse_forwarding: bool,
@@ -169,6 +238,11 @@ pub struct SshServerOptions {
     /// When true, `exec` requests run their command line with `/bin/sh -c`
     /// on this machine (Unix only), the way sshd hands it to a login shell.
     /// When false, session channels open but every `exec` is refused.
+    ///
+    /// Such a double runs what its client sends, so it never accepts a
+    /// credential that is published in this file. It makes a client key of
+    /// its own and accepts only that one: take it from
+    /// [`SshServerDouble::spec`] or [`SshServerDouble::client_private_key_pem`].
     pub allow_exec: bool,
     /// When true, `tcpip-forward` requests listen on `127.0.0.1` here and
     /// forward each connection back as a `forwarded-tcpip` channel. When
@@ -191,6 +265,13 @@ pub struct SshServerOptions {
     /// exit with status 0. For a server whose shell this machine does not
     /// have. Takes precedence over `allow_exec`.
     pub scripted_exec: Option<Vec<(String, String)>>,
+}
+
+impl SshServerOptions {
+    /// Whether an `exec` reaches this machine's shell.
+    fn runs_commands(&self) -> bool {
+        self.allow_exec && self.scripted_exec.is_none()
+    }
 }
 
 impl Default for SshServerOptions {
@@ -230,12 +311,14 @@ pub enum CommandOutcome {
 /// A command the double ran, once it ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinishedCommand {
-    /// The command line exactly as the client sent it.
+    /// The command line as the client sent it, cut at 4096 bytes.
     pub command: String,
     pub outcome: CommandOutcome,
 }
 
-/// What the double did for `exec` and `tcpip-forward` requests.
+/// What the double did for `exec` and `tcpip-forward` requests. Each list
+/// keeps its latest entries within a fixed bound, and a command line longer
+/// than 4096 bytes is cut to that.
 #[derive(Clone, Debug, Default)]
 pub struct RemoteRecords {
     /// Every `exec` command line received, refused or not, in order.
@@ -265,6 +348,8 @@ impl RemoteLog {
 /// A running in-process SSH server.
 pub struct SshServerDouble {
     addr: SocketAddr,
+    /// The key made for this double when it runs commands.
+    client_key_pem: Option<String>,
     acceptor: Arc<Acceptor>,
 }
 
@@ -279,15 +364,23 @@ struct Acceptor {
     accepted_auth: Arc<Mutex<Vec<String>>>,
     connections: AtomicUsize,
     remote: Arc<RemoteLog>,
-    /// One per accepted connection: aborting it cuts the connection.
+    /// One permit per connection, held until its link and its session ended.
+    admission: Arc<tokio::sync::Semaphore>,
+    /// One permit per open remote forward.
+    forward_slots: Arc<tokio::sync::Semaphore>,
+    /// One per live connection: aborting it cuts the connection.
     links: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl Acceptor {
-    fn serve<S>(&self, mut stream: S)
+    fn serve<S>(&self, stream: S)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        let Ok(permit) = Arc::clone(&self.admission).try_acquire_owned() else {
+            return;
+        };
+        let permit = Arc::new(permit);
         self.connections.fetch_add(1, Ordering::SeqCst);
         let handler = DoubleHandler {
             destinations: Arc::clone(&self.destinations),
@@ -299,22 +392,59 @@ impl Acceptor {
             sessions: std::collections::HashMap::new(),
             pids: Arc::new(Mutex::new(std::collections::HashMap::new())),
             remote_forwards: std::collections::HashMap::new(),
+            forward_slots: Arc::clone(&self.forward_slots),
+            forwarded_slots: Arc::new(tokio::sync::Semaphore::new(MAX_FORWARDED_CONNECTIONS)),
             withheld: Vec::new(),
         };
         let config = Arc::clone(&self.config);
         // The session runs on one end of an in-memory pipe and this task
         // carries the connection to the other, so aborting it drops the
         // connection the way a network failure would.
-        let (session_end, mut link_end) = tokio::io::duplex(64 * 1024);
+        let (session_end, link_end) = tokio::io::duplex(64 * 1024);
+        let link_permit = Arc::clone(&permit);
         let link = tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut link_end).await;
+            carry(stream, link_end).await;
+            drop(link_permit);
         });
-        self.links.lock().expect("links").push(link.abort_handle());
+        {
+            let mut links = self.links.lock().expect("links");
+            links.retain(|link| !link.is_finished());
+            links.push(link.abort_handle());
+        }
         tokio::spawn(async move {
+            let _permit = permit;
             if let Ok(session) = server::run_stream(config, session_end, handler).await {
                 let _ = session.await;
             }
         });
+    }
+}
+
+/// Carry bytes between an accepted connection and its session's pipe until
+/// both directions end. Once the session has ended, a client that stays
+/// connected without reading is let go after [`LINK_DRAIN`].
+async fn carry<S>(stream: S, session: tokio::io::DuplexStream)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let (mut from_client, mut to_client) = tokio::io::split(stream);
+    let (mut from_session, mut to_session) = tokio::io::split(session);
+    let inbound = async {
+        let _ = tokio::io::copy(&mut from_client, &mut to_session).await;
+        let _ = to_session.shutdown().await;
+    };
+    let outbound = async {
+        let _ = tokio::io::copy(&mut from_session, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+    };
+    tokio::pin!(inbound, outbound);
+    tokio::select! {
+        () = &mut inbound => outbound.await,
+        () = &mut outbound => {
+            let _ = tokio::time::timeout(LINK_DRAIN, inbound).await;
+        }
     }
 }
 
@@ -366,13 +496,19 @@ impl SshServerDouble {
             .chain(options.additional_host_key_pems.iter().copied())
             .map(|pem| russh::keys::decode_secret_key(pem, None).expect("test host key parses"))
             .collect::<Vec<_>>();
-        let authorized_fingerprint = options.authorized_key_pem.map(|pem| {
-            russh::keys::decode_secret_key(pem, None)
-                .expect("test client key parses")
-                .public_key()
-                .fingerprint(HashAlg::Sha256)
+        // A double that runs commands hands them to a shell on this machine,
+        // so only the test that started it may authenticate.
+        let client_key_pem = options.runs_commands().then(|| {
+            PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519)
+                .expect("fresh client key")
+                .to_openssh(LineEnding::LF)
+                .expect("fresh client key encodes")
                 .to_string()
         });
+        let authorized_fingerprint = client_key_pem
+            .as_deref()
+            .or(options.authorized_key_pem)
+            .map(fingerprint_of_pem);
 
         let preferred = match options.kex_algorithms.as_deref() {
             None => russh::Preferred::DEFAULT,
@@ -419,6 +555,8 @@ impl SshServerDouble {
             accepted_auth: Arc::new(Mutex::new(Vec::new())),
             connections: AtomicUsize::new(0),
             remote: Arc::new(RemoteLog::default()),
+            admission: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            forward_slots: Arc::new(tokio::sync::Semaphore::new(MAX_FORWARDS)),
             links: Mutex::new(Vec::new()),
         });
         let acceptor_for_task = Arc::clone(&acceptor);
@@ -428,7 +566,28 @@ impl SshServerDouble {
             }
         });
 
-        Self { addr, acceptor }
+        Self {
+            addr,
+            client_key_pem,
+            acceptor,
+        }
+    }
+
+    /// The private key this double made for its client, when it runs
+    /// commands (`allow_exec`): the only credential it accepts. `None` for
+    /// every other double, which accepts what its options name.
+    pub fn client_private_key_pem(&self) -> Option<&str> {
+        self.client_key_pem.as_deref()
+    }
+
+    /// A [`TunnelSpec`](crate::TunnelSpec) that reaches this double: as
+    /// [`spec_for`], with the key this double made when it has one.
+    pub fn spec(&self, proxy_config_id: &str) -> crate::TunnelSpec {
+        let mut spec = spec_for(proxy_config_id, &self.host(), self.port());
+        if let Some(pem) = &self.client_key_pem {
+            spec.private_key_pem.clone_from(pem);
+        }
+        spec
     }
 
     /// What the double did for `exec` and `tcpip-forward` requests so far.
@@ -477,7 +636,8 @@ impl SshServerDouble {
         self.addr.port()
     }
 
-    /// Every `(host, port)` the double was asked to forward to, in order. This
+    /// Every `(host, port)` the double was asked to forward to, in order, the
+    /// latest 4096 of them. This
     /// is the proof that traffic went *through* the tunnel.
     pub fn forwarded_targets(&self) -> Vec<(String, u16)> {
         self.acceptor.forwarded.lock().expect("forwarded").clone()
@@ -521,6 +681,10 @@ struct DoubleHandler {
     /// This connection's remote forwards, by port: dropping the sender stops
     /// the forward's listener.
     remote_forwards: std::collections::HashMap<u32, tokio::sync::oneshot::Sender<()>>,
+    /// The whole double's permits for open remote forwards.
+    forward_slots: Arc<tokio::sync::Semaphore>,
+    /// This connection's permits for forwarded connections.
+    forwarded_slots: Arc<tokio::sync::Semaphore>,
     /// Channel opens left unanswered: dropping a reply would refuse it.
     withheld: Vec<(Channel<Msg>, server::ChannelOpenHandle)>,
 }
@@ -580,8 +744,14 @@ async fn run_command(
     let id = channel.id();
     let (mut read, write) = channel.split();
     let finish = |outcome: CommandOutcome| {
-        let command = command.clone();
-        log.record(move |records| records.finished.push(FinishedCommand { command, outcome }));
+        let command = preview(&command);
+        log.record(move |records| {
+            remember(
+                &mut records.finished,
+                FinishedCommand { command, outcome },
+                |finished| finished.command.len(),
+            );
+        });
     };
     let spawned = tokio::process::Command::new("/bin/sh")
         .arg("-c")
@@ -685,17 +855,25 @@ async fn run_command(
     finish(outcome);
 }
 
+impl DoubleHandler {
+    fn record_auth(&self, method: &str) {
+        remember(
+            &mut self.accepted_auth.lock().expect("accepted auth"),
+            method.to_string(),
+            String::len,
+        );
+    }
+}
+
 impl server::Handler for DoubleHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        let accepted =
-            user == self.options.username && self.options.password.as_deref() == Some(password);
+        let accepted = !self.options.runs_commands()
+            && user == self.options.username
+            && self.options.password.as_deref() == Some(password);
         if accepted {
-            self.accepted_auth
-                .lock()
-                .expect("accepted auth")
-                .push("password".to_string());
+            self.record_auth("password");
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -711,10 +889,7 @@ impl server::Handler for DoubleHandler {
         let accepted = user == self.options.username
             && self.authorized_fingerprint.as_deref() == Some(offered.as_str());
         if accepted {
-            self.accepted_auth
-                .lock()
-                .expect("accepted auth")
-                .push("publickey".to_string());
+            self.record_auth("publickey");
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -732,10 +907,11 @@ impl server::Handler for DoubleHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let port = port_to_connect as u16;
-        self.forwarded
-            .lock()
-            .expect("forwarded")
-            .push((host_to_connect.to_string(), port));
+        remember(
+            &mut self.forwarded.lock().expect("forwarded"),
+            (preview(host_to_connect), port),
+            |(host, _)| host.len(),
+        );
 
         if self
             .options
@@ -743,6 +919,10 @@ impl server::Handler for DoubleHandler {
             .as_ref()
             .is_some_and(|(host, withheld)| host == host_to_connect && *withheld == port)
         {
+            if self.withheld.len() >= MAX_PENDING_CHANNELS {
+                reply.reject(ChannelOpenFailure::ResourceShortage).await;
+                return Ok(());
+            }
             self.withheld.push((channel, reply));
             return Ok(());
         }
@@ -786,8 +966,21 @@ impl server::Handler for DoubleHandler {
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.sessions.len() >= MAX_PENDING_CHANNELS {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
         self.sessions.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.sessions.remove(&channel);
         Ok(())
     }
 
@@ -798,8 +991,9 @@ impl server::Handler for DoubleHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).into_owned();
-        self.remote
-            .record(|records| records.exec_commands.push(command.clone()));
+        self.remote.record(|records| {
+            remember(&mut records.exec_commands, preview(&command), String::len);
+        });
         let opened = self.sessions.remove(&channel);
         if let Some(script) = &self.options.scripted_exec {
             let Some(opened) = opened else {
@@ -871,6 +1065,12 @@ impl server::Handler for DoubleHandler {
         if !self.options.allow_remote_forwarding || address != "127.0.0.1" || *port != 0 {
             return Ok(false);
         }
+        if self.remote_forwards.len() >= MAX_FORWARDS_PER_CONNECTION {
+            return Ok(false);
+        }
+        let Ok(forward_permit) = Arc::clone(&self.forward_slots).try_acquire_owned() else {
+            return Ok(false);
+        };
         let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
             return Ok(false);
         };
@@ -882,11 +1082,21 @@ impl server::Handler for DoubleHandler {
         let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
         self.remote_forwards.insert(u32::from(bound), stop_tx);
         self.remote
-            .record(|records| records.forward_ports.push(bound));
+            .record(|records| remember(&mut records.forward_ports, bound, |_| 0));
         let handle = session.handle();
         let log = Arc::clone(&self.remote);
+        let slots = Arc::clone(&self.forwarded_slots);
         tokio::spawn(async move {
             loop {
+                // Taken before the connection, so what waits for a permit
+                // waits in the listen backlog.
+                let permit = tokio::select! {
+                    permit = Arc::clone(&slots).acquire_owned() => permit,
+                    _ = &mut stop => break,
+                };
+                let Ok(permit) = permit else {
+                    break;
+                };
                 let accepted = tokio::select! {
                     accepted = listener.accept() => accepted,
                     _ = &mut stop => break,
@@ -896,22 +1106,31 @@ impl server::Handler for DoubleHandler {
                 };
                 let handle = handle.clone();
                 tokio::spawn(async move {
-                    let opened = handle
-                        .channel_open_forwarded_tcpip(
+                    let opened = tokio::time::timeout(
+                        CONFIRM_DEADLINE,
+                        handle.channel_open_forwarded_tcpip(
                             "127.0.0.1",
                             u32::from(bound),
                             peer.ip().to_string(),
                             u32::from(peer.port()),
-                        )
-                        .await;
-                    if let Ok(channel) = opened {
-                        let mut stream = channel.into_stream();
-                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut inbound).await;
+                        ),
+                    )
+                    .await;
+                    match opened {
+                        Ok(Ok(channel)) => {
+                            let mut stream = channel.into_stream();
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut inbound).await;
+                        }
+                        Ok(Err(_)) => {}
+                        // russh keeps the unconfirmed channel for the life of
+                        // the connection, so its permit is not given back.
+                        Err(_) => permit.forget(),
                     }
                 });
             }
             drop(listener);
-            log.record(|records| records.cancelled_forwards.push(bound));
+            drop(forward_permit);
+            log.record(|records| remember(&mut records.cancelled_forwards, bound, |_| 0));
         });
         Ok(true)
     }
@@ -948,6 +1167,14 @@ pub fn spec_for(proxy_config_id: &str, host: &str, port: u16) -> crate::TunnelSp
 pub struct TunnelledOrigin {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
+    /// Owns the listener and every exchange.
+    server: tokio::task::AbortHandle,
+}
+
+impl Drop for TunnelledOrigin {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
 }
 
 impl TunnelledOrigin {
@@ -962,13 +1189,18 @@ impl TunnelledOrigin {
         let addr = listener.local_addr().expect("origin addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&requests);
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
+            let mut exchanges = tokio::task::JoinSet::new();
             loop {
+                while exchanges.try_join_next().is_some() {}
+                if exchanges.len() >= MAX_ORIGIN_EXCHANGES {
+                    exchanges.join_next().await;
+                }
                 let Ok((mut stream, _peer)) = listener.accept().await else {
                     break;
                 };
                 let recorder = Arc::clone(&recorder);
-                tokio::spawn(async move {
+                exchanges.spawn(tokio::time::timeout(ORIGIN_EXCHANGE_DEADLINE, async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buffer = vec![0u8; 8192];
                     let read = stream.read(&mut buffer).await.unwrap_or(0);
@@ -976,20 +1208,27 @@ impl TunnelledOrigin {
                         return;
                     }
                     let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-                    recorder
-                        .lock()
-                        .expect("requests")
-                        .push(request.lines().next().unwrap_or_default().to_string());
+                    remember(
+                        &mut recorder.lock().expect("requests"),
+                        preview(request.lines().next().unwrap_or_default()),
+                        String::len,
+                    );
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes()).await;
                     let _ = stream.flush().await;
-                });
+                }));
             }
-        });
-        Self { addr, requests }
+            while exchanges.join_next().await.is_some() {}
+        })
+        .abort_handle();
+        Self {
+            addr,
+            requests,
+            server,
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -1000,7 +1239,7 @@ impl TunnelledOrigin {
         format!("http://{}/", self.addr)
     }
 
-    /// Request lines the origin actually received.
+    /// Request lines the origin actually received, the latest 4096 of them.
     pub fn request_lines(&self) -> Vec<String> {
         self.requests.lock().expect("requests").clone()
     }
@@ -1023,3 +1262,282 @@ pub use crate::wireguard::{
     WireGuardTestPeerOptions, is_wireguard_message, test_client_private_key, test_key,
     test_peer_private_key, test_preshared_key,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::client;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A client that trusts any host key and holds the reply to each channel
+    /// the server opens, announcing it on `asked`.
+    struct SilentClient {
+        asked: Arc<tokio::sync::Notify>,
+        held: Vec<(Channel<client::Msg>, client::ChannelOpenHandle)>,
+    }
+
+    impl client::Handler for SilentClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        async fn server_channel_open_forwarded_tcpip(
+            &mut self,
+            channel: Channel<client::Msg>,
+            _connected_address: &str,
+            _connected_port: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: client::ChannelOpenHandle,
+            _session: &mut client::Session,
+        ) -> Result<(), Self::Error> {
+            self.held.push((channel, reply));
+            self.asked.notify_one();
+            Ok(())
+        }
+    }
+
+    async fn connect(
+        server: &SshServerDouble,
+        asked: &Arc<tokio::sync::Notify>,
+    ) -> client::Handle<SilentClient> {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        server.acceptor.serve(far);
+        client::connect_stream(
+            Arc::new(client::Config::default()),
+            near,
+            SilentClient {
+                asked: Arc::clone(asked),
+                held: Vec::new(),
+            },
+        )
+        .await
+        .expect("key exchange")
+    }
+
+    async fn offer_key(handle: &mut client::Handle<SilentClient>, pem: &str) -> bool {
+        let key = russh::keys::decode_secret_key(pem, None).expect("client key parses");
+        handle
+            .authenticate_publickey(
+                "operator",
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+            )
+            .await
+            .expect("an answer to the key")
+            .success()
+    }
+
+    async fn signed_in(server: &SshServerDouble) -> client::Handle<SilentClient> {
+        let mut handle = connect(server, &Arc::default()).await;
+        assert!(offer_key(&mut handle, CLIENT_ED25519_PEM).await);
+        handle
+    }
+
+    #[tokio::test]
+    async fn a_double_that_runs_commands_accepts_only_the_key_it_made() {
+        let options = SshServerOptions {
+            allow_exec: true,
+            ..SshServerOptions::default()
+        };
+        let server = SshServerDouble::start(options.clone()).await;
+        let own = server.client_private_key_pem().expect("a key of its own");
+
+        let mut handle = connect(&server, &Arc::default()).await;
+        assert!(!offer_key(&mut handle, CLIENT_ED25519_PEM).await);
+        assert!(
+            !handle
+                .authenticate_password("operator", "s3cret")
+                .await
+                .expect("an answer to the password")
+                .success()
+        );
+        assert!(offer_key(&mut handle, own).await);
+
+        let other = SshServerDouble::start(options).await;
+        assert!(
+            other.client_private_key_pem().expect("a key of its own") != own,
+            "each double makes a fresh key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_double_that_runs_nothing_keeps_the_usual_credentials() {
+        let server = SshServerDouble::start(SshServerOptions {
+            allow_exec: true,
+            scripted_exec: Some(Vec::new()),
+            ..SshServerOptions::default()
+        })
+        .await;
+        assert!(server.client_private_key_pem().is_none());
+        signed_in(&server).await;
+    }
+
+    #[test]
+    fn a_history_keeps_its_latest_entries_within_both_bounds() {
+        let mut numbers = Vec::new();
+        for number in 0..HISTORY_ENTRIES + 3 {
+            remember(&mut numbers, number, |_| 0);
+        }
+        assert_eq!(numbers.len(), HISTORY_ENTRIES);
+        assert_eq!(numbers.first(), Some(&3));
+        assert_eq!(numbers.last(), Some(&(HISTORY_ENTRIES + 2)));
+
+        let entry = "x".repeat(HISTORY_TEXT_MAX);
+        let fit = HISTORY_BYTES / HISTORY_TEXT_MAX;
+        let mut texts = Vec::new();
+        for _ in 0..fit + 5 {
+            remember(&mut texts, entry.clone(), String::len);
+        }
+        assert_eq!(texts.len(), fit);
+    }
+
+    #[test]
+    fn recorded_text_is_cut_at_a_character_boundary() {
+        assert_eq!(preview("short"), "short");
+        let long = format!("{}\u{e9}", "x".repeat(HISTORY_TEXT_MAX - 1));
+        assert_eq!(preview(&long), "x".repeat(HISTORY_TEXT_MAX - 1));
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_bound_are_dropped_and_ended_ones_make_room() {
+        let server = SshServerDouble::start(SshServerOptions::default()).await;
+        let mut clients = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let (near, far) = tokio::io::duplex(1024);
+            server.acceptor.serve(far);
+            clients.push(near);
+        }
+        let (mut refused, far) = tokio::io::duplex(1024);
+        server.acceptor.serve(far);
+        assert_eq!(server.connections(), MAX_CONNECTIONS);
+        assert_eq!(refused.read(&mut [0; 1]).await.expect("end of stream"), 0);
+
+        drop(clients);
+        // Every permit comes back once every link and session has ended.
+        drop(
+            server
+                .acceptor
+                .admission
+                .acquire_many(MAX_CONNECTIONS as u32)
+                .await
+                .expect("permits"),
+        );
+        let _client = signed_in(&server).await;
+        assert_eq!(server.acceptor.links.lock().expect("links").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn session_channels_are_bounded_and_a_closed_one_makes_room() {
+        let server = SshServerDouble::start(SshServerOptions::default()).await;
+        let handle = signed_in(&server).await;
+        for _ in 0..=MAX_PENDING_CHANNELS {
+            let channel = handle.channel_open_session().await.expect("a channel");
+            channel.close().await.expect("close");
+        }
+        let mut open = Vec::new();
+        for _ in 0..MAX_PENDING_CHANNELS {
+            open.push(handle.channel_open_session().await.expect("a channel"));
+        }
+        assert!(matches!(
+            handle.channel_open_session().await,
+            Err(russh::Error::ChannelOpenFailure(
+                ChannelOpenFailure::ResourceShortage
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_forwards_are_bounded_per_connection_and_in_all() {
+        let server = SshServerDouble::start(SshServerOptions {
+            allow_remote_forwarding: true,
+            ..SshServerOptions::default()
+        })
+        .await;
+        let mut clients = Vec::new();
+        let mut last_port = 0;
+        for _ in 0..MAX_FORWARDS / MAX_FORWARDS_PER_CONNECTION {
+            let client = signed_in(&server).await;
+            for _ in 0..MAX_FORWARDS_PER_CONNECTION {
+                last_port = client
+                    .tcpip_forward("127.0.0.1", 0)
+                    .await
+                    .expect("a forward");
+            }
+            assert!(client.tcpip_forward("127.0.0.1", 0).await.is_err());
+            clients.push(client);
+        }
+        let another = signed_in(&server).await;
+        assert!(another.tcpip_forward("127.0.0.1", 0).await.is_err());
+
+        clients
+            .last()
+            .expect("a client")
+            .cancel_tcpip_forward("127.0.0.1", last_port)
+            .await
+            .expect("cancelled");
+        server
+            .wait_for_remote(|records| (!records.cancelled_forwards.is_empty()).then_some(()))
+            .await;
+        another
+            .tcpip_forward("127.0.0.1", 0)
+            .await
+            .expect("the cancelled forward made room");
+    }
+
+    /// A client that never answers a forwarded channel open holds the
+    /// connection behind it only to the deadline, and keeps its session.
+    #[tokio::test]
+    async fn an_unanswered_forwarded_channel_is_given_up_at_the_deadline() {
+        let server = SshServerDouble::start(SshServerOptions {
+            allow_remote_forwarding: true,
+            ..SshServerOptions::default()
+        })
+        .await;
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let mut client = connect(&server, &asked).await;
+        assert!(offer_key(&mut client, CLIENT_ED25519_PEM).await);
+        let port = client
+            .tcpip_forward("127.0.0.1", 0)
+            .await
+            .expect("a forward");
+        let mut inbound = tokio::net::TcpStream::connect(("127.0.0.1", port as u16))
+            .await
+            .expect("connect to the forwarded port");
+        asked.notified().await;
+
+        // Nothing but the deadline is waited for from here.
+        tokio::time::pause();
+        tokio::time::advance(CONFIRM_DEADLINE).await;
+        tokio::time::resume();
+        assert_eq!(inbound.read(&mut [0; 1]).await.expect("end of stream"), 0);
+        assert!(!client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_origin_ends_its_idle_connections() {
+        let origin = TunnelledOrigin::start("hello").await;
+        let mut idle = tokio::net::TcpStream::connect(origin.addr())
+            .await
+            .expect("connect");
+        // Served after the idle one was accepted, so that one has its task.
+        let mut served = tokio::net::TcpStream::connect(origin.addr())
+            .await
+            .expect("connect");
+        served
+            .write_all(b"GET /served HTTP/1.1\r\n\r\n")
+            .await
+            .expect("request");
+        let mut answer = Vec::new();
+        served.read_to_end(&mut answer).await.expect("response");
+        assert!(answer.ends_with(b"hello"));
+        assert_eq!(origin.request_lines(), ["GET /served HTTP/1.1"]);
+
+        drop(origin);
+        assert_eq!(idle.read(&mut [0; 1]).await.expect("end of stream"), 0);
+    }
+}

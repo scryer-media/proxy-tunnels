@@ -114,10 +114,38 @@ struct HostKeyState {
     algorithm: Option<Algorithm>,
 }
 
+/// Asks the observer whether the verified host key may still be used. Every
+/// channel passes through [`HostKeyAuthority::check`] first, whichever side
+/// opens it.
+#[derive(Clone)]
+struct HostKeyAuthority {
+    observer: Arc<dyn TunnelObserver>,
+    proxy_config_id: String,
+    state: Arc<Mutex<HostKeyState>>,
+}
+
+impl HostKeyAuthority {
+    fn check(&self) -> Result<(), TunnelError> {
+        let fingerprint = self
+            .state
+            .lock()
+            .expect("host key state")
+            .fingerprint
+            .clone()
+            .ok_or_else(|| TunnelError::Engine(crate::EngineFault::NoVerifiedHostKey))?;
+        self.authorize(&fingerprint)
+    }
+
+    fn authorize(&self, fingerprint: &str) -> Result<(), TunnelError> {
+        self.observer
+            .authorize_host_key(&self.proxy_config_id, fingerprint)
+    }
+}
+
 /// An SSH tunnel to one configured server.
 pub struct SshTunnelProvider {
     spec: TunnelSpec,
-    observer: Arc<dyn TunnelObserver>,
+    authority: HostKeyAuthority,
     transport: Arc<dyn crate::endpoint::EndpointTransport>,
     source: Mutex<Option<std::net::SocketAddr>>,
     host_key: Arc<Mutex<HostKeyState>>,
@@ -138,12 +166,17 @@ impl SshTunnelProvider {
     /// first dial, so starting a tunnel front never blocks the caller that
     /// merely wants an egress URL.
     pub fn new(spec: TunnelSpec, observer: Arc<dyn TunnelObserver>) -> Self {
+        let host_key = Arc::new(Mutex::new(HostKeyState::default()));
         Self {
+            authority: HostKeyAuthority {
+                observer,
+                proxy_config_id: spec.proxy_config_id.clone(),
+                state: Arc::clone(&host_key),
+            },
             spec,
-            observer,
             transport: Arc::new(crate::endpoint::SystemEndpointTransport),
             source: Mutex::new(None),
-            host_key: Arc::new(Mutex::new(HostKeyState::default())),
+            host_key,
             negotiated_kex: Arc::new(Mutex::new(None)),
             negotiated_host_key: Arc::new(Mutex::new(None)),
             server_ident: Arc::new(Mutex::new(None)),
@@ -236,8 +269,7 @@ impl SshTunnelProvider {
             .expect("presented host key")
             .take()
             .ok_or_else(|| TunnelError::Engine(crate::EngineFault::NoVerifiedHostKey))?;
-        self.observer
-            .authorize_host_key(&self.spec.proxy_config_id, &fingerprint)?;
+        self.authority.authorize(&fingerprint)?;
 
         // Trust on first use, after authentication succeeds. This persists
         // continuity of identity; it does not independently verify first use.
@@ -282,7 +314,8 @@ impl SshTunnelProvider {
                 fingerprint = fingerprint.as_str(),
                 "pinned an SSH host key on first use"
             );
-            self.observer
+            self.authority
+                .observer
                 .host_key_pinned(&self.spec.proxy_config_id, &fingerprint);
         }
 
@@ -363,6 +396,7 @@ impl SshTunnelProvider {
             negotiated_host_key: Arc::clone(&self.negotiated_host_key),
             server_ident: Arc::clone(&self.server_ident),
             forwards: Arc::clone(&forwards),
+            authority: self.authority.clone(),
             _alive: alive_tx,
         };
         let connected = async {
@@ -398,15 +432,7 @@ impl SshTunnelProvider {
     }
 
     fn authorize_host_key(&self) -> Result<(), TunnelError> {
-        let fingerprint = self
-            .host_key
-            .lock()
-            .expect("host key state")
-            .fingerprint
-            .clone()
-            .ok_or_else(|| TunnelError::Engine(crate::EngineFault::NoVerifiedHostKey))?;
-        self.observer
-            .authorize_host_key(&self.spec.proxy_config_id, &fingerprint)
+        self.authority.check()
     }
 
     /// The live session, establishing one if there is none.
@@ -694,7 +720,7 @@ impl SshTunnelProvider {
                 })?;
             // Anything the server sends before its answer belongs to the
             // command and is handed on in order.
-            let mut early = Vec::new();
+            let mut early = remote::EarlyMessages::default();
             loop {
                 match read.wait().await {
                     Some(ChannelMsg::Success) => return Ok(early),
@@ -719,7 +745,12 @@ impl SshTunnelProvider {
                             endpoint.connection_lost(crate::LostCause::ExecUnanswered),
                         ));
                     }
-                    Some(message) => early.push(message),
+                    // Final as well: the command may be running.
+                    Some(message) => early.push(message).map_err(|remote::EarlyOverflow| {
+                        ChannelFailure::Destination(
+                            endpoint.connection_lost(crate::LostCause::ExecFlooded),
+                        )
+                    })?,
                 }
             }
         })
@@ -733,6 +764,10 @@ impl SshTunnelProvider {
         match requested {
             Ok(early) => Ok(RemoteCommand::start(read, write, early, endpoint)),
             Err(failure) => {
+                // Nobody reads this channel any more. Dropping the read half
+                // first frees a session task waiting for room in it, which
+                // would otherwise never get to the close.
+                drop(read);
                 let _ = write.close().await;
                 Err(failure)
             }
@@ -876,6 +911,8 @@ struct SshClientHandler {
     server_ident: Arc<Mutex<Option<String>>>,
     /// This connection's remote forwards, by listening address and port.
     forwards: Arc<remote::ForwardTable>,
+    /// Asked again before each inbound channel is accepted.
+    authority: HostKeyAuthority,
     /// Never sent on: russh drops the handler when the connection's session
     /// task ends, and the drop is what wakes [`SshSession::alive`].
     _alive: watch::Sender<()>,
@@ -956,6 +993,18 @@ impl client::Handler for SshClientHandler {
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        if let Err(error) = self.authority.check() {
+            tracing::warn!(
+                host = self.host.as_str(),
+                port = self.port,
+                %error,
+                "refused a forwarded connection: the host key is no longer authorized"
+            );
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         remote::route_forwarded(
             &self.forwards,
             channel,
@@ -1808,6 +1857,11 @@ mod tests {
             negotiated_host_key: Arc::new(Mutex::new(None)),
             server_ident: Arc::new(Mutex::new(None)),
             forwards: Arc::default(),
+            authority: HostKeyAuthority {
+                observer: Arc::new(NoopTunnelObserver),
+                proxy_config_id: "proxy-learned-key".to_string(),
+                state: Arc::clone(&state),
+            },
             _alive: watch::channel(()).0,
         };
         let first = public_key_of(crate::test_support::HOST_ED25519_PEM);
@@ -2086,6 +2140,278 @@ mod tests {
                 "proxy-tofu-order".to_string(),
                 crate::test_support::HOST_KEY_FINGERPRINT.to_string()
             )]
+        );
+        provider.shutdown().await;
+    }
+
+    /// An in-memory SSH server that accepts any key and sends `output` on a
+    /// command's channel, one message each, before it answers the exec
+    /// request; then it answers, or never does.
+    #[derive(Clone)]
+    struct EarlyOutput {
+        output: Vec<bytes::Bytes>,
+        answer: bool,
+        execs: Arc<std::sync::atomic::AtomicUsize>,
+        closed: Arc<tokio::sync::Notify>,
+    }
+
+    impl EarlyOutput {
+        fn new(output: Vec<bytes::Bytes>, answer: bool) -> Self {
+            Self {
+                output,
+                answer,
+                execs: Arc::default(),
+                closed: Arc::default(),
+            }
+        }
+
+        fn provider(&self) -> SshTunnelProvider {
+            SshTunnelProvider::new(
+                crate::test_support::spec_for("proxy-early-output", "seedbox.test", 22),
+                Arc::new(NoopTunnelObserver),
+            )
+            .with_transport(Arc::new(self.clone()))
+        }
+    }
+
+    impl russh::server::Handler for EarlyOutput {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            _key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.execs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for data in &self.output {
+                session.data(channel, data.clone())?;
+            }
+            if self.answer {
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            _channel: russh::ChannelId,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.closed.notify_one();
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::endpoint::EndpointTransport for EarlyOutput {
+        async fn connect(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<crate::endpoint::EndpointStream, TunnelError> {
+            let host_key =
+                russh::keys::decode_secret_key(crate::test_support::HOST_ED25519_PEM, None)
+                    .expect("test host key parses");
+            let config = Arc::new(russh::server::Config {
+                keys: vec![host_key],
+                inactivity_timeout: None,
+                ..russh::server::Config::default()
+            });
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let handler = self.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, server, handler).await {
+                    let _ = session.await;
+                }
+            });
+            Ok(crate::endpoint::EndpointStream {
+                stream: Box::new(client),
+                source: None,
+            })
+        }
+    }
+
+    async fn assert_early_output_ends_the_command(output: Vec<bytes::Bytes>) {
+        let server = EarlyOutput::new(output, false);
+        let provider = server.provider();
+
+        let error = provider
+            .exec(&["true"])
+            .await
+            .err()
+            .expect("the flood ends the command");
+
+        assert!(
+            matches!(
+                error,
+                TunnelError::ConnectionLost {
+                    cause: crate::LostCause::ExecFlooded,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        server.closed.notified().await;
+        assert_eq!(
+            server.execs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a command that may have started is not sent again"
+        );
+        provider.shutdown().await;
+    }
+
+    /// The server and the client share memory and the clock is paused, so a
+    /// command that waited for its answer would end at the request timeout
+    /// instead, as `ExecSilent`.
+    #[tokio::test(start_paused = true)]
+    async fn too_many_messages_before_the_exec_answer_end_the_command() {
+        assert_early_output_ends_the_command(vec![
+            bytes::Bytes::from_static(b"x");
+            remote::EARLY_MESSAGES_MAX + 1
+        ])
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn too_many_bytes_before_the_exec_answer_end_the_command() {
+        const PACKET: usize = 32 * 1024;
+        let packets = remote::EARLY_BYTES_MAX / PACKET + 1;
+        assert!(packets < remote::EARLY_MESSAGES_MAX);
+        assert_early_output_ends_the_command(vec![
+            bytes::Bytes::from_static(&[b'x'; PACKET]);
+            packets
+        ])
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_within_the_bound_before_the_exec_answer_is_kept() {
+        use tokio::io::AsyncReadExt;
+
+        let server = EarlyOutput::new(
+            vec![bytes::Bytes::from_static(b"x"); remote::EARLY_MESSAGES_MAX],
+            true,
+        );
+        let provider = server.provider();
+
+        let mut command = provider.exec(&["true"]).await.expect("exec");
+        let mut output = Vec::new();
+        command
+            .stdout
+            .take()
+            .expect("stdout")
+            .read_to_end(&mut output)
+            .await
+            .expect("stdout");
+
+        assert_eq!(output, vec![b'x'; remote::EARLY_MESSAGES_MAX]);
+        provider.shutdown().await;
+    }
+
+    /// Authorizes the host key until told otherwise, and records what it was
+    /// asked.
+    #[derive(Default)]
+    struct RevocableObserver {
+        revoked: std::sync::atomic::AtomicBool,
+        asked: Mutex<Vec<(String, String)>>,
+    }
+
+    impl TunnelObserver for RevocableObserver {
+        fn tunnel_dial_failed(&self, _proxy_config_id: &str, _message: &str) {}
+        fn tunnel_dial_succeeded(&self, _proxy_config_id: &str) {}
+        fn host_key_pinned(&self, _proxy_config_id: &str, _fingerprint: &str) {}
+        fn authorize_host_key(
+            &self,
+            proxy_config_id: &str,
+            fingerprint: &str,
+        ) -> Result<(), TunnelError> {
+            self.asked
+                .lock()
+                .expect("asked")
+                .push((proxy_config_id.to_string(), fingerprint.to_string()));
+            if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(TunnelError::Engine(crate::EngineFault::ProviderStopped));
+            }
+            Ok(())
+        }
+    }
+
+    /// A forward opened while the host key was authorized accepts nothing
+    /// once it is not, and accepts again when it is.
+    #[tokio::test]
+    async fn a_forwarded_connection_is_refused_while_the_host_key_is_revoked() {
+        use tokio::io::AsyncReadExt;
+
+        let server = SshServerDouble::start(SshServerOptions {
+            allow_remote_forwarding: true,
+            ..SshServerOptions::default()
+        })
+        .await;
+        let observer = Arc::new(RevocableObserver::default());
+        let provider = SshTunnelProvider::new(
+            server.spec("proxy-revoked"),
+            Arc::clone(&observer) as Arc<dyn TunnelObserver>,
+        );
+        let mut forward = provider.forward_remote().await.expect("forward");
+        let port = forward.port();
+
+        observer.asked.lock().expect("asked").clear();
+        observer
+            .revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut refused = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to the forwarded port");
+        let mut answer = Vec::new();
+        tokio::select! {
+            biased;
+            _ = forward.accept() => panic!("a revoked host key admitted a connection"),
+            read = refused.read_to_end(&mut answer) => {
+                read.expect("the refused connection closes");
+            }
+        }
+        assert!(answer.is_empty());
+        assert_eq!(
+            observer.asked.lock().expect("asked").as_slice(),
+            [(
+                "proxy-revoked".to_string(),
+                HOST_KEY_FINGERPRINT.to_string()
+            )]
+        );
+
+        observer
+            .revoked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let admitted = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to the forwarded port");
+        let accepted = forward.accept().await.expect("accepted");
+        assert_eq!(
+            accepted.originator_port,
+            admitted.local_addr().expect("local address").port(),
+            "the refused connection was not queued"
         );
         provider.shutdown().await;
     }
